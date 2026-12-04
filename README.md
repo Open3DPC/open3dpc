@@ -266,8 +266,9 @@ printed stickers; the Swift and Kotlin readers were extracted from them. Every p
 vectors, and the generator's matrix, SVG and STL match, byte for byte, the generator it was ported from.
 
 The JavaScript library and the command are on npm as [`open3dpc`](https://www.npmjs.com/package/open3dpc) and
-[`open3dpc-cli`](https://www.npmjs.com/package/open3dpc-cli); the Swift package is taken from this repository,
-and the Kotlin library is not yet in a package registry. The libraries are young, and their API may change. The
+[`open3dpc-cli`](https://www.npmjs.com/package/open3dpc-cli); the Kotlin library is on Maven Central as
+[`org.open3dpc:open3dpc`](https://central.sonatype.com/artifact/org.open3dpc/open3dpc); the Swift package is
+taken from this repository. The libraries are young, and their API may change. The
 readers refuse some codes on purpose and have [known limits](docs/reader-pipeline.md#known-limits-of-the-readers).
 Reading distance and success rate across printers and phones are
 [not yet published](docs/concept.md#what-has-not-been-measured). If you print and scan codes, please
