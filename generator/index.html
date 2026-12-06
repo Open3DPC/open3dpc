@@ -76,7 +76,7 @@
         <label><span>Max height, mm</span><input name="maxHeight" type="number" min="1" step="0.1" placeholder="any"></label>
         <label><span>Checksum at least</span><select name="minCrc"><option value="0">any</option><option value="3">3 bits</option><option value="4">4 bits</option><option value="6">6 bits</option><option value="8">8 bits</option><option value="10">10 bits</option></select></label>
       </div>
-      <p class="hint">Limits include the quiet zone. Rows × columns; taller codes carry a longer checksum. “Random pass” is the share of random cell patterns a reader would take for a code of this length and shape.</p>
+      <p class="hint">Limits include the quiet zone. Rows × columns; taller codes carry a longer checksum. “Up to” is the longest payload the shape holds; “spare” bits are filled with padding. “Random pass” is the share of random cell patterns a reader would take for a code of this length and shape.</p>
       <div class="shapes" id="shapes" role="radiogroup" aria-label="Code shape"></div>
       <button type="button" id="more" class="link">Show larger shapes</button>
     </fieldset>

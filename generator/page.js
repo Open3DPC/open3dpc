@@ -69,6 +69,12 @@ function shapesFor({ payload, module, maxWidth, maxHeight, minCrc }) {
     .slice(0, 80);
 }
 
+/** The longest payload the shape holds, and how much of it this payload leaves unused. */
+function capacity(n, { h, w }) {
+  const most = o.payloadCapacity(h, w);
+  return `Up to ${most} bits` + (most > n ? `, ${most - n} spare` : '');
+}
+
 /** Valid patterns over possible patterns: 2^payload values of this length among 2^(data region + CRC). */
 const randomPass = (n, { h, w }) => 2 ** (n - (h * w - 1));
 
@@ -119,6 +125,7 @@ function render() {
     card.innerHTML = o.svg(o.encode(payload, shape.h, shape.w), { module, quietZone: true });
     card.append(Object.assign(document.createElement('b'), { textContent: `${shape.h} × ${shape.w}` }),
       Object.assign(document.createElement('span'), { textContent: `${mm(s.quietWidth)} × ${mm(s.quietHeight)}\u00a0mm`, style: 'all:unset' }),
+      Object.assign(document.createElement('span'), { textContent: capacity(payload.length, shape), style: 'all:unset' }),
       Object.assign(document.createElement('span'), { textContent: `CRC-${o.crcWidth(shape.h)}, random pass ${percent(randomPass(payload.length, shape))}`, style: 'all:unset' }));
     label.append(input, card);
     return label;

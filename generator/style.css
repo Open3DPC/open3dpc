@@ -35,7 +35,7 @@ input:not([type=radio]):not([type=checkbox]),select{font:inherit;font-size:1rem;
 .segmented input:focus-visible+span,.shapes input:focus-visible+span{outline:2px solid var(--accent);outline-offset:2px}
 .shapes{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
 .shapes span{display:grid;grid-template-columns:52px 1fr;gap:2px 12px;align-items:center;height:100%;padding:12px;border:1px solid var(--line);border-radius:11px;cursor:pointer;font-size:.8rem;color:var(--muted)}
-.shapes svg{width:52px;height:44px;grid-row:1/4}
+.shapes svg{width:52px;height:44px;grid-row:1/5}
 .shapes b{font-size:.98rem;color:var(--ink);font-variant-numeric:tabular-nums}
 .shapes input:checked+span{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 .preview{background:#e9e9e4;border:1px solid var(--line);border-radius:16px;padding:28px;display:grid;place-items:center;min-height:300px}
