@@ -9,7 +9,7 @@ let larger = false;
 let current = null;
 
 /** The longest payload this page makes. */
-const MAX_BITS = 99;
+const MAX_BITS = 256;
 const FIELDS = ['mode', 'value', 'bits', 'nozzle', 'passes', 'module', 'height', 'plate', 'maxWidth', 'maxHeight', 'minCrc'];
 
 function restore() {

@@ -2,6 +2,10 @@
 
 One version number for the npm packages `open3dpc` and `open3dpc-cli`, the Kotlin library `org.open3dpc:open3dpc` and the Swift package. Each tag `vX.Y.Z` is a release on GitHub and stages the packages; the maintainer approves them on npmjs.com and central.sonatype.com.
 
+## Unreleased
+
+- The generator page makes payloads up to 256 bits, up from 99. The format and the library had no such limit; only the page did.
+
 ## 0.1.4 — 2026-11-28
 
 - The Kotlin library is on Maven Central as `org.open3dpc:open3dpc`. A tag uploads it to the Central Portal, signed, where the maintainer presses Publish, the way the npm packages are staged. `docs/android.md` points at Maven Central.
