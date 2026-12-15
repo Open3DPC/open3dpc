@@ -47,11 +47,12 @@
     <fieldset id="payload">
       <legend>Payload</legend>
       <div class="segmented" role="radiogroup" aria-label="Payload type">
-        <label><input type="radio" name="mode" value="integer" checked><span>Number</span></label>
+        <label><input type="radio" name="mode" value="integer" checked><span>Decimal</span></label>
+        <label><input type="radio" name="mode" value="hex"><span>Hex</span></label>
         <label><input type="radio" name="mode" value="binary"><span>Bits</span></label>
       </div>
       <div class="row">
-        <label class="grow"><span id="valueLabel">Number</span><input id="value" name="value" inputmode="numeric" value="9999" spellcheck="false"></label>
+        <label class="grow"><span id="valueLabel">Decimal</span><input id="value" name="value" inputmode="numeric" value="9999" spellcheck="false"></label>
         <label id="lengthField"><span>Length, bits</span><input name="bits" type="number" min="1" max="256" step="1" value="14" placeholder="auto"></label>
       </div>
       <p class="hint">The length is part of what a reader sees. Give all the codes of one kind the same length: 14 bits hold 0 to 16383. Encoded payload: <output id="canonical"></output></p>

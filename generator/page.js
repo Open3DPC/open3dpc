@@ -7,6 +7,7 @@ const mm = (value) => String(Number(value.toFixed(2)));
 let selected = { h: 4, w: 6 };
 let larger = false;
 let current = null;
+let shownMode = 'integer';
 
 /** The longest payload this page makes. */
 const MAX_BITS = 256;
@@ -38,12 +39,10 @@ const percent = (share) => (share >= 0.01 ? `${Number((share * 100).toPrecision(
 function read() {
   const mode = form.elements.mode.value;
   const text = form.elements.value.value.replace(/\s+/g, '');
-  const fixedLength = mode === 'integer' ? number('bits', 'Length', true) ?? 0 : 0;
+  const fixedLength = mode === 'binary' ? 0 : number('bits', 'Length', true) ?? 0;
   if (text.length > MAX_BITS) throw new RangeError(`The payload is too long: at most ${MAX_BITS} bits.`);
   if (!Number.isInteger(fixedLength) || fixedLength > MAX_BITS) throw new RangeError(`Length must be a whole number of bits, at most ${MAX_BITS}.`);
-  let payload = text;
-  if (mode === 'integer') payload = o.bitsFromInteger(text, fixedLength);
-  else if (!/^[01]+$/.test(text)) throw new TypeError('Bits are one or more 0 and 1.');
+  const payload = bitsOf(mode, text, fixedLength);
   if (payload.length > MAX_BITS) throw new RangeError(`This page makes codes up to ${MAX_BITS} bits.`);
 
   const nozzle = number('nozzle', 'Nozzle');
@@ -169,26 +168,48 @@ form.addEventListener('input', (event) => {
   labels();
   render();
 });
-/** Switching between a number and bits keeps the payload: the value is rewritten in the other form. */
+/**
+ * The payload bits of a value typed in one of the three forms. A decimal or hex value is a number, padded to the
+ * fixed length; with no length, decimal takes the fewest bits and hex four bits a digit, its leading zeros kept.
+ */
+function bitsOf(mode, text, fixedLength) {
+  if (mode === 'integer') return o.bitsFromInteger(text, fixedLength);
+  if (mode === 'hex') {
+    const digits = text.replace(/^0x/i, '');
+    if (!/^[0-9a-f]+$/i.test(digits)) throw new TypeError('Hex is one or more digits 0–9 and A–F.');
+    const bits = BigInt(`0x${digits}`).toString(2);
+    const width = fixedLength || digits.length * 4;
+    if (bits.length > width) throw new RangeError(`0x${digits.toUpperCase()} needs ${bits.length} bits; the fixed length is ${width}.`);
+    return bits.padStart(width, '0');
+  }
+  if (!/^[01]+$/.test(text)) throw new TypeError('Bits are one or more 0 and 1.');
+  return text;
+}
+/** Switching between decimal, hex and bits keeps the payload: the value is rewritten in the other form. */
 function convert(mode) {
   const field = form.elements.value;
   const text = field.value.replace(/\s+/g, '');
+  const from = shownMode;
+  shownMode = mode;
+  if (from === mode || text === '') return;
   try {
-    if (mode === 'binary' && /^\d+$/.test(text)) {
-      const length = Number(form.elements.bits.value) || 0;
-      field.value = o.bitsFromInteger(text, length);
-    } else if (mode === 'integer' && /^[01]+$/.test(text)) {
-      field.value = BigInt(`0b${text}`).toString();
-      form.elements.bits.value = text.length; // the length is part of the payload
+    const bits = bitsOf(from, text, from === 'binary' ? 0 : Number(form.elements.bits.value) || 0);
+    if (mode === 'binary') field.value = bits;
+    else {
+      const value = BigInt(`0b${bits}`);
+      field.value = mode === 'hex' ? value.toString(16).toUpperCase().padStart(Math.ceil(bits.length / 4), '0') : value.toString();
+      form.elements.bits.value = bits.length; // the length is part of the payload
     }
-  } catch { /* a number longer than its fixed length stays as typed, and the page says why */ }
+  } catch { /* a value that does not read stays as typed, and the page says why */ }
 }
 function labels() {
-  const binary = form.elements.mode.value === 'binary';
-  $('valueLabel').textContent = binary ? 'Bits' : 'Number';
-  $('lengthField').hidden = binary;
+  const mode = form.elements.mode.value;
+  $('valueLabel').textContent = { integer: 'Decimal', hex: 'Hex', binary: 'Bits' }[mode];
+  form.elements.value.inputMode = mode === 'hex' ? 'text' : 'numeric';
+  $('lengthField').hidden = mode === 'binary';
 }
-window.addEventListener('hashchange', () => { restore(); labels(); render(); });
+window.addEventListener('hashchange', () => { restore(); shownMode = form.elements.mode.value; labels(); render(); });
 restore();
+shownMode = form.elements.mode.value;
 labels();
 render();
