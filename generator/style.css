@@ -66,6 +66,8 @@ button.link{justify-self:start;background:none;border:0;padding:0;color:var(--ac
 .open-scanner{display:none;align-items:center;justify-content:center;min-height:52px;border-radius:10px;background:var(--accent);color:var(--on-accent);font-weight:650;text-decoration:none;grid-column:1/-1}
 @media (pointer:coarse){.phone{display:block;padding:0;border:0;background:none}.phone-qr,.phone-text{display:none}.open-scanner{display:flex}}
 @media (max-width:480px){.phone{grid-template-columns:1fr}.phone-qr{max-width:200px}}
-.clearable{position:relative;display:block}.clearable input{padding-right:38px}
-.clear{position:absolute;right:5px;top:50%;transform:translateY(-50%);width:30px;height:30px;padding:0;border:0;border-radius:50%;background:var(--soft);color:var(--muted);font:600 .8rem/1 inherit;cursor:pointer}
-.clear:hover{color:var(--ink)}
+.clearable{position:relative;display:block}.clearable input{padding-right:34px}
+.clear{position:absolute;right:10px;top:50%;width:18px;height:18px;min-height:0;margin-top:-9px;padding:0;border:0;border-radius:50%;background:var(--muted);opacity:.55;cursor:pointer}
+.clear::before,.clear::after{content:"";position:absolute;left:50%;top:50%;width:9px;height:1.6px;margin:-.8px 0 0 -4.5px;border-radius:1px;background:var(--field);transform:rotate(45deg)}
+.clear::after{transform:rotate(-45deg)}
+.clear:hover,.clear:focus-visible{opacity:.85}
