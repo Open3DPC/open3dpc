@@ -11,6 +11,8 @@ let shownMode = 'integer';
 
 /** The longest payload this page makes. */
 const MAX_BITS = 256;
+/** With no length typed, a number takes the bits it needs, and never fewer than this. */
+const AUTO_BITS = 14;
 const FIELDS = ['mode', 'value', 'bits', 'nozzle', 'passes', 'module', 'height', 'plate', 'maxWidth', 'maxHeight', 'minCrc'];
 
 function restore() {
@@ -168,22 +170,32 @@ form.addEventListener('input', (event) => {
   labels();
   render();
 });
-/**
- * The payload bits of a value typed in one of the three forms. A decimal or hex value is a number, padded to the
- * fixed length; with no length, decimal takes the fewest bits and hex four bits a digit, its leading zeros kept.
- */
-function bitsOf(mode, text, fixedLength) {
-  if (mode === 'integer') return o.bitsFromInteger(text, fixedLength);
+/** The number a decimal or hex value stands for, or a reason. */
+function numberOf(mode, text) {
   if (mode === 'hex') {
     const digits = text.replace(/^0x/i, '');
     if (!/^[0-9a-f]+$/i.test(digits)) throw new TypeError('Hex is one or more digits 0–9 and A–F.');
-    const bits = BigInt(`0x${digits}`).toString(2);
-    const width = fixedLength || digits.length * 4;
-    if (bits.length > width) throw new RangeError(`0x${digits.toUpperCase()} needs ${bits.length} bits; the fixed length is ${width}.`);
-    return bits.padStart(width, '0');
+    return BigInt(`0x${digits}`);
   }
-  if (!/^[01]+$/.test(text)) throw new TypeError('Bits are one or more 0 and 1.');
-  return text;
+  if (!/^\d+$/.test(text)) throw new TypeError('A decimal number is digits 0–9 only.');
+  return BigInt(text);
+}
+/** The length a number takes when none is typed: the bits it needs, at least AUTO_BITS. */
+const autoLength = (number) => Math.max(AUTO_BITS, number.toString(2).length);
+/**
+ * The payload bits of a value typed in one of the three forms. A decimal or hex value is a number, padded to the
+ * typed length, or with none to its automatic length.
+ */
+function bitsOf(mode, text, fixedLength) {
+  if (mode === 'binary') {
+    if (!/^[01]+$/.test(text)) throw new TypeError('Bits are one or more 0 and 1.');
+    return text;
+  }
+  const number = numberOf(mode, text);
+  const bits = number.toString(2);
+  const width = fixedLength || autoLength(number);
+  if (bits.length > width) throw new RangeError(`${mode === 'hex' ? `0x${number.toString(16).toUpperCase()}` : number} needs ${bits.length} bits; the length is ${width}. Clear the length to let it grow.`);
+  return bits.padStart(width, '0');
 }
 /** Switching between decimal, hex and bits keeps the payload: the value is rewritten in the other form. */
 function convert(mode) {
@@ -197,8 +209,9 @@ function convert(mode) {
     if (mode === 'binary') field.value = bits;
     else {
       const value = BigInt(`0b${bits}`);
-      field.value = mode === 'hex' ? value.toString(16).toUpperCase().padStart(Math.ceil(bits.length / 4), '0') : value.toString();
-      form.elements.bits.value = bits.length; // the length is part of the payload
+      field.value = mode === 'hex' ? value.toString(16).toUpperCase() : value.toString();
+      // The length is part of the payload: it stays automatic only while that gives the same bits.
+      if (bits.length !== autoLength(value)) form.elements.bits.value = bits.length;
     }
   } catch { /* a value that does not read stays as typed, and the page says why */ }
 }
@@ -207,7 +220,21 @@ function labels() {
   $('valueLabel').textContent = { integer: 'Decimal', hex: 'Hex', binary: 'Bits' }[mode];
   form.elements.value.inputMode = mode === 'hex' ? 'text' : 'numeric';
   $('lengthField').hidden = mode === 'binary';
+  // An empty length is automatic: the field shows the length the value gets, and ✕ brings that back.
+  const length = form.elements.bits;
+  const typed = length.value !== '';
+  $('lengthClear').hidden = !typed;
+  $('lengthLabel').textContent = typed ? 'Length, bits' : 'Length, bits · auto';
+  let automatic = String(AUTO_BITS);
+  try { automatic = String(autoLength(numberOf(mode, form.elements.value.value.replace(/\s+/g, '')))); } catch { /* the error says why */ }
+  length.placeholder = automatic;
 }
+$('lengthClear').addEventListener('click', () => {
+  form.elements.bits.value = '';
+  form.elements.bits.focus();
+  labels();
+  render();
+});
 window.addEventListener('hashchange', () => { restore(); shownMode = form.elements.mode.value; labels(); render(); });
 restore();
 shownMode = form.elements.mode.value;

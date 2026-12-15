@@ -53,9 +53,9 @@
       </div>
       <div class="row">
         <label class="grow"><span id="valueLabel">Decimal</span><input id="value" name="value" inputmode="numeric" value="9999" spellcheck="false"></label>
-        <label id="lengthField"><span>Length, bits</span><input name="bits" type="number" min="1" max="256" step="1" value="14" placeholder="auto"></label>
+        <label id="lengthField"><span id="lengthLabel">Length, bits · auto</span><span class="clearable"><input name="bits" type="number" min="1" max="256" step="1" placeholder="14"><button type="button" id="lengthClear" class="clear" aria-label="Clear the length: automatic" hidden>✕</button></span></label>
       </div>
-      <p class="hint">The length is part of what a reader sees. Give all the codes of one kind the same length: 14 bits hold 0 to 16383. Encoded payload: <output id="canonical"></output></p>
+      <p class="hint">The length is part of what a reader sees. Give all the codes of one kind the same length: 14 bits hold 0 to 16383. Left empty, the length is 14 bits, or as many as the number needs. Encoded payload: <output id="canonical"></output></p>
     </fieldset>
 
     <fieldset id="printer">

@@ -5,7 +5,8 @@ One version number for the npm packages `open3dpc` and `open3dpc-cli`, the Kotli
 ## Unreleased
 
 - The generator page makes payloads up to 256 bits, up from 99. The format and the library had no such limit; only the page did.
-- The generator page takes a payload as Decimal (formerly Number), Hex or Bits; switching keeps the payload. Hex with no length takes four bits a digit, its leading zeros kept.
+- The generator page takes a payload as Decimal (formerly Number), Hex or Bits; switching keeps the payload.
+- The length is automatic until one is typed: 14 bits, or as many as the number needs; the field shows it, and ✕ clears a typed one.
 
 ## 0.1.4 — 2026-11-28
 
