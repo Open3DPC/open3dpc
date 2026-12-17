@@ -280,5 +280,5 @@ Code and test vectors: [Apache 2.0](LICENSE). Specification, documentation and f
 [CC BY 4.0](LICENSE-docs). Neither licence covers the name Open3DPC as a trade mark.
 QR Code is a registered trademark of DENSO WAVE INCORPORATED.
 
-Created by [Roman Simonov](https://romanaerl.github.io) from [Doinga](https://doinga.com) for [Enforso](https://enforso.com) and [Pilldone](https://pilldone.com),
-and open-sourced for 3D printing enthusiasts everywhere.
+Created by [romanaerl](https://romanaerl.github.io) at [Doinga](https://doinga.com) for [Enforso](https://enforso.com) and [Pilldone](https://pilldone.com),
+and open-sourced for 3D printing enthusiasts across the globe.
