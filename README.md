@@ -11,7 +11,8 @@ Print a code into anything. Scan it with a phone.</p>
 <a href="https://open3dpc.org/make">Make a code</a> &nbsp;·&nbsp;
 <a href="https://open3dpc.org/scan">Scan one</a> &nbsp;·&nbsp;
 <a href="#build-it-into-your-app">Build it in</a> &nbsp;·&nbsp;
-<a href="spec/v2.md">Specification</a>
+<a href="spec/v2.md">Specification</a> &nbsp;·&nbsp;
+<a href="https://www.reddit.com/r/open3dpc/">Discuss on Reddit</a>
 </p>
 
 <p align="center"><a href="https://open3dpc.org"><img src="docs/img/hero.svg" width="640" alt="A drawing of a two-color tile with an Open3DPC code holding the number 4242"></a></p>
@@ -272,7 +273,7 @@ taken from this repository. The libraries are young, and their API may change. T
 readers refuse some codes on purpose and have [known limits](docs/reader-pipeline.md#known-limits-of-the-readers).
 Reading distance and success rate across printers and phones are
 [not yet published](docs/concept.md#what-has-not-been-measured). If you print and scan codes, please
-[tell us how it went](CONTRIBUTING.md).
+[tell us how it went](CONTRIBUTING.md), here or on [r/open3dpc](https://www.reddit.com/r/open3dpc/).
 
 ## Licence
 
