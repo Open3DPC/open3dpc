@@ -6,10 +6,10 @@ Core Video). iOS 15 and macOS 12 or later.
 ## 1. Add the package
 
 In Xcode: File, Add Package Dependencies, `https://github.com/Open3DPC/open3dpc`, up to the next
-major version from 3.1.0, product `Open3DPCKit`. Or in `Package.swift`:
+major version from 3.1.1, product `Open3DPCKit`. Or in `Package.swift`:
 
 ```swift
-dependencies: [.package(url: "https://github.com/Open3DPC/open3dpc", from: "3.1.0")],
+dependencies: [.package(url: "https://github.com/Open3DPC/open3dpc", from: "3.1.1")],
 targets: [.target(name: "App", dependencies: [.product(name: "Open3DPCKit", package: "open3dpc")])]
 ```
 

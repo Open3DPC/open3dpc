@@ -2,12 +2,15 @@
 
 One version number for the npm packages `open3dpc` and `open3dpc-cli`, the Kotlin library `org.open3dpc:open3dpc` and the Swift package. Each tag `vX.Y.Z` is a release on GitHub and stages the packages; the maintainer approves them on npmjs.com and central.sonatype.com.
 
-## Unreleased
+## 3.1.1 — 2026-12-27
+
+The readers of 3.1.0, faster. No interface changed, and they read the same codes.
 
 - **The Swift reader takes about half the time**, and reads exactly what 3.1.0 reads. Pixels are read in place, a check stops as soon as its outcome is certain, and a rectangle proposed twice in a frame is straightened once.
 - **A valid code that a Swift session does not accept is read once**, as in Kotlin and JavaScript. It was read again from its inner contour, so naming the lengths made every other code in view cost more.
 - **Swift debug builds are usable**: without optimisation a frame took about 17 times as long in 3.1.0.
 - The Kotlin and JavaScript readers stop the same checks early.
+- 3.1.0 is a tag and a Swift release only: its npm and Maven packages were not published, and 3.1.1 takes their place.
 
 ## 3.1.0 — 2026-12-27
 
