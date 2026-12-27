@@ -2,7 +2,7 @@
 
 One version number for the npm packages `open3dpc` and `open3dpc-cli`, the Kotlin library `org.open3dpc:open3dpc` and the Swift package. Each tag `vX.Y.Z` is a release on GitHub and stages the packages; the maintainer approves them on npmjs.com and central.sonatype.com.
 
-## Unreleased
+## 0.2.0 — 2026-12-27
 
 - **V3, a mirror-resistant code** ([spec/v3.md](spec/v3.md)). Its frame is two-sided: the left and right sides are twice as thick, so a reader knows whether it sees the code from the front or from behind, and reads the same payload from both. The code is one module wider; cells, checksum and everything else are as in V2, and V2 codes read as before. Readers up to 0.1.4 read V3 codes badly: update them before you print one.
 - All three readers read both versions. A reading says `twoSided` and `mirrored` (Swift: `isTwoSided`, `isMirrored`); the option `requireTwoSided` accepts V3 codes only.
