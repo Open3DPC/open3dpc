@@ -695,7 +695,9 @@ function refinedOuterFrames(image) {
     let hits = 0;
     for (let i = 1; i <= 15; i++) {
       const fraction = from + (span * i) / 16;
+      // No use is made of a line under 0.60, 9 of the 15: with 7 misses it is not looked at further.
       if (material(vertical ? position : width * fraction, vertical ? height * fraction : position, probe, light)) hits++;
+      else if (i - hits > 6) return 0;
     }
     return hits / 15;
   };
@@ -837,9 +839,15 @@ function sampleCore(image, shapes = null) {
   for (const light of [false, true]) {
     const isMaterial = (brightness, x, y) => (light ? brightness > field.at(x, y) : brightness < field.at(x, y));
     const materialAt = (x, y, span, minimumHalf) => isMaterial(image.brightness(x, y, span, minimumHalf), x, y);
-    const materialFraction = (cx, cy, rx, ry, span) => {
+    // With atLeast, a cell that cannot reach that many of its 25 probes any more is given up early.
+    const materialFraction = (cx, cy, rx, ry, span, atLeast = 0) => {
       let hits = 0;
-      for (const ox of OFFSETS) for (const oy of OFFSETS) if (materialAt(cx + ox * rx, cy + oy * ry, span)) hits++;
+      let seen = 0;
+      for (const ox of OFFSETS) for (const oy of OFFSETS) {
+        seen++;
+        if (materialAt(cx + ox * rx, cy + oy * ry, span)) hits++;
+        else if (seen - hits > 25 - atLeast) return hits / 25;
+      }
       return hits / 25;
     };
 
@@ -981,7 +989,7 @@ function sampleCore(image, shapes = null) {
       const blockScore = (corner, hm, vm) => {
         const x = corner.x > 0 ? horizontal : width - horizontal - hm;
         const y = corner.y > 0 ? vertical : height - vertical - vm;
-        return materialFraction(x + hm / 2, y + vm / 2, hm * 0.34, vm * 0.34, span);
+        return materialFraction(x + hm / 2, y + vm / 2, hm * 0.34, vm * 0.34, span, 22);
       };
       const markers = (hm, vm) => CORNERS.filter((corner) => blockScore(corner, hm, vm) >= 0.88);
       const measuredMarkers = markers(mx, my);

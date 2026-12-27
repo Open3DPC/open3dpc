@@ -47,6 +47,22 @@ final class ReaderTests: XCTestCase {
         }
     }
 
+    /// A valid code that the session does not accept costs a frame no more than one it accepts: its inner
+    /// contour is not read again. Small codes, because of a large one only the outer contour is proposed.
+    func testARefusedCodeIsReadOnce() throws {
+        for (height, width) in [(4, 6), (5, 5)] {
+            let matrix = try XCTUnwrap(Open3DPC.encode(payload: bits("10011100001111"), geometry: .init(height: height, width: width)))
+            let buffer = Grey(matrix, module: 10, margin: 8).pixelBuffer
+            func examined(_ accepts: Bool) throws -> Int {
+                let decoder = Open3DPCFrameDecoder()
+                decoder.accepts = { _ in accepts }
+                XCTAssertEqual(decoder.analyze(pixelBuffer: buffer).compactMap(\.physical).count, 1)
+                return decoder.examined
+            }
+            XCTAssertEqual(try examined(false), try examined(true), "\(height)×\(width)")
+        }
+    }
+
     private func assertTwoSided(_ found: [Open3DPCReading], _ fixture: Fixture, _ label: String) {
         XCTAssertTrue(found.allSatisfy {
             $0.bits == fixture.payload && $0.geometry == .init(height: fixture.h, width: fixture.w) && $0.isTwoSided && $0.isMirrored == fixture.mirrored

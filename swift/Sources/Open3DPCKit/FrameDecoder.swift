@@ -116,6 +116,8 @@ final class Open3DPCFrameDecoder {
     private(set) var search = Search.contours
     /// Which codes end the hand-over; a reader sets its own options here.
     var accepts: (Open3DPC.Validated) -> Bool = { _ in true }
+    /// How many proposals the last frame looked into.
+    private(set) var examined = 0
     private let coarseQuads = ContourQuads.coarse()
     private let secondQuads = ContourQuads.second()
     private static let clusterOverlap: CGFloat = 0.45
@@ -163,12 +165,16 @@ final class Open3DPCFrameDecoder {
         guard let proposals = search == .vision
             ? visionProposals(in: pixelBuffer, region: region) : contourProposals(in: luma, region: region) else { return [] }
         var raw: [Observation] = []
+        var registrations: [Registration] = []
+        examined = 0
         for proposal in proposals {
             // A code's outer contour and its inner opening are one code: once it validated, the
-            // clustering below would discard the other reading anyway, and it costs a frame.
+            // clustering below would discard the other reading anyway, and it costs a frame. That holds for
+            // a code the session does not accept too.
             if search == .contours, raw.contains(where: {
-                $0.physical.map(accepts) == true && overlap(bounds(of: $0.corners), bounds(of: proposal.corners)) >= Self.clusterOverlap
+                $0.physical != nil && overlap(bounds(of: $0.corners), bounds(of: proposal.corners)) >= Self.clusterOverlap
             }) { continue }
+            examined += 1
             let observation = analyze(
                 proposal: proposal,
                 source: source,
@@ -177,7 +183,8 @@ final class Open3DPCFrameDecoder {
                 coarseProposalCount: proposals.count,
                 roiSize: roiSize,
                 startedAt: startedAt,
-                validationGates: validationGates
+                validationGates: validationGates,
+                registrations: &registrations
             )
             if let observation { raw.append(observation) }
         }
@@ -333,7 +340,8 @@ final class Open3DPCFrameDecoder {
         coarseProposalCount: Int,
         roiSize: CGSize,
         startedAt: CFAbsoluteTime,
-        validationGates: Open3DPCValidationGates
+        validationGates: Open3DPCValidationGates,
+        registrations: inout [Registration]
     ) -> Observation? {
         let corners = proposal.corners
         let extent = source.extent
@@ -435,40 +443,14 @@ final class Open3DPCFrameDecoder {
             )
         }
 
-        // Only a second-pass quadrilateral is allowed to define a perspective transform.
-        // Therefore a bad coarse contour cannot turn an otherwise useful crop into a warped
-        // raster before the physical frame checks even begin.
         let registered = secondary.compactMap { candidate -> (corners: [CGPoint], sampling: SamplingResult)? in
-            let preflight = oppositeInteriorMaterial(
-                in: luma,
-                topLeft: candidate[0], topRight: candidate[1], bottomRight: candidate[2], bottomLeft: candidate[3]
+            if let known = registrations.first(where: { $0.candidate == candidate }) { return known.result }
+            let result = registration(
+                of: candidate, source: source, luma: luma, validationGates: validationGates,
+                rectifyMilliseconds: &rectifyMilliseconds, sampleMilliseconds: &sampleMilliseconds, rectifiedCandidates: &rectifiedCandidates
             )
-            guard preflight.hasOppositeMaterial else { return nil }
-            // The interior check belongs to the code, so it runs on the contour Vision proposed.
-            // The rectification does not: it is aimed deliberately wide. See `expanded`.
-            let registration = Self.expanded(candidate)
-            let rectifyMark = CFAbsoluteTimeGetCurrent()
-            let corrected = source.applyingFilter("CIPerspectiveCorrection", parameters: [
-                "inputTopLeft": CIVector(cgPoint: registration[0]),
-                "inputTopRight": CIVector(cgPoint: registration[1]),
-                "inputBottomLeft": CIVector(cgPoint: registration[3]),
-                "inputBottomRight": CIVector(cgPoint: registration[2]),
-            ])
-            guard let image = imageData(from: corrected) else {
-                rectifyMilliseconds += elapsed(since: rectifyMark)
-                return nil
-            }
-            rectifyMilliseconds += elapsed(since: rectifyMark)
-            rectifiedCandidates += 1
-            let sampleMark = CFAbsoluteTimeGetCurrent()
-            let sampling = sampledMatricesOnEitherAxis(from: image, validationGates: validationGates)
-            sampleMilliseconds += elapsed(since: sampleMark)
-            if var sampled = sampling.matrices.first, sampled.kind == .thin,
-               let (kind, whole) = cutShort(in: luma, corners: registration, canvas: CGSize(width: image.width, height: image.height), sampled: sampled) {
-                sampled.kind = kind
-                return (whole, SamplingResult(matrices: [sampled], rejection: "", diagnostics: sampling.diagnostics, hasPhysicalSignature: true))
-            }
-            return (registration, sampling)
+            registrations.append((candidate, result))
+            return result
         }
         guard let selected = registered.max(by: { samplingPriority($0.sampling) < samplingPriority($1.sampling) }) else {
             return observation(
@@ -552,6 +534,47 @@ final class Open3DPCFrameDecoder {
             preflight: preflightRecord,
             detail: failureDetail
         )
+    }
+
+    /// What one second-pass quadrilateral gave, kept for the frame: overlapping proposals
+    /// often lead to the very same one. One that is a pixel off is measured anew: small codes can read in one and
+    /// not in the other.
+    private typealias Registration = (candidate: [CGPoint], result: (corners: [CGPoint], sampling: SamplingResult)?)
+
+    /// Only a second-pass quadrilateral is allowed to define a perspective transform. Therefore a bad coarse
+    /// contour cannot turn an otherwise useful crop into a warped raster before the physical frame checks begin.
+    private func registration(
+        of candidate: [CGPoint], source: CIImage, luma: LumaPlane, validationGates: Open3DPCValidationGates,
+        rectifyMilliseconds: inout Double, sampleMilliseconds: inout Double, rectifiedCandidates: inout Int
+    ) -> (corners: [CGPoint], sampling: SamplingResult)? {
+        let preflight = oppositeInteriorMaterial(
+            in: luma,
+            topLeft: candidate[0], topRight: candidate[1], bottomRight: candidate[2], bottomLeft: candidate[3]
+        )
+        guard preflight.hasOppositeMaterial else { return nil }
+        // The interior check belongs to the code, so it runs on the contour Vision proposed.
+        // The rectification does not: it is aimed deliberately wide. See `expanded`.
+        let registration = Self.expanded(candidate)
+        let rectifyMark = CFAbsoluteTimeGetCurrent()
+        let corrected = source.applyingFilter("CIPerspectiveCorrection", parameters: [
+            "inputTopLeft": CIVector(cgPoint: registration[0]),
+            "inputTopRight": CIVector(cgPoint: registration[1]),
+            "inputBottomLeft": CIVector(cgPoint: registration[3]),
+            "inputBottomRight": CIVector(cgPoint: registration[2]),
+        ])
+        let raster = imageData(from: corrected)
+        rectifyMilliseconds += (CFAbsoluteTimeGetCurrent() - rectifyMark) * 1_000
+        guard let image = raster else { return nil }
+        rectifiedCandidates += 1
+        let sampleMark = CFAbsoluteTimeGetCurrent()
+        let sampling = withExtendedLifetime(image) { sampledMatricesOnEitherAxis(from: image, validationGates: validationGates) }
+        sampleMilliseconds += (CFAbsoluteTimeGetCurrent() - sampleMark) * 1_000
+        if var sampled = sampling.matrices.first, sampled.kind == .thin,
+           let (kind, whole) = cutShort(in: luma, corners: registration, canvas: CGSize(width: image.width, height: image.height), sampled: sampled) {
+            sampled.kind = kind
+            return (whole, SamplingResult(matrices: [sampled], rejection: "", diagnostics: sampling.diagnostics, hasPhysicalSignature: true))
+        }
+        return (registration, sampling)
     }
 
     /// The thick pair of a two-sided frame that was cut short. A quadrilateral found on the opening of a code
@@ -651,8 +674,9 @@ final class Open3DPCFrameDecoder {
 
         /// `point` is in Core Image space for the full frame: origin bottom-left.
         func brightness(atImagePoint point: CGPoint) -> Double {
-            let x = min(max(Int(point.x.rounded()), 0), width - 1)
-            let y = min(max(Int((CGFloat(height) - point.y).rounded()), 0), height - 1)
+            let column = Int(point.x.rounded()), row = Int((CGFloat(height) - point.y).rounded())
+            let x = column < 0 ? 0 : column > width - 1 ? width - 1 : column
+            let y = row < 0 ? 0 : row > height - 1 ? height - 1 : row
             return Double(base.load(fromByteOffset: y * bytesPerRow + x, as: UInt8.self))
         }
     }
@@ -871,6 +895,12 @@ final class Open3DPCFrameDecoder {
     static let featureRayFractions = [0.3, 0.5, 0.7]
     /// How far the module a shape's frame gives across may differ from the one it gives down: perspective.
     static let hintedAspectLimit = 0.35
+    /// Where the probes of a cell sit, in its half-width.
+    @inline(__always) private static func probeOffset(_ index: Int) -> Double {
+        switch index { case 0: -0.55; case 1: -0.28; case 2: 0; case 3: 0.28; default: 0.55 }
+    }
+    /// The probes of 25 that make a corner a marker, 0.88.
+    private static let markerHits = 22
     /// How far it may differ from a module measured between two edges of one kind, which glare does not move.
     static let hintedEdgeLimit = 0.12
     /// Glare only thins material, so a module measured from a run of it is short, never long: the range allowed.
@@ -1000,6 +1030,8 @@ final class Open3DPCFrameDecoder {
         }
         let probeSpan = max(1, shortestSide / 220)
         let samples = 15
+        /// No use is made of a line under 0.60, 9 of the 15: with 7 misses it is not looked at further.
+        let mostMisses = 6
         let field = ThresholdField(image: image, span: probeSpan)
         guard field.contrast >= 28 else {
             return []
@@ -1033,14 +1065,20 @@ final class Open3DPCFrameDecoder {
             crossFrom: Double = 0, crossTo: Double = 1
         ) -> Double {
             let span = max(0.05, crossTo - crossFrom)
-            let hits = (1...samples).filter { index in
+            var hits = 0, index = 1
+            while index <= samples {
                 let fraction = crossFrom + span * Double(index) / Double(samples + 1)
                 let x = vertical ? position : width * fraction
                 let y = vertical ? height * fraction : position
                 let brightness = image.brightness(x: x, y: y, span: probeSpan)
                 let threshold = field(x, y)
-                return materialIsLight ? brightness > threshold : brightness < threshold
-            }.count
+                if materialIsLight ? brightness > threshold : brightness < threshold {
+                    hits += 1
+                } else if index - hits > mostMisses {
+                    return 0
+                }
+                index += 1
+            }
             return Double(hits) / Double(samples)
         }
         /// Every plausible frame line in a search band, ordered outermost first.
@@ -1418,16 +1456,24 @@ final class Open3DPCFrameDecoder {
                 materialIsLight ? brightness > field(x, y) : brightness < field(x, y)
             }
 
-            func materialFraction(centerX: Double, centerY: Double, xRadius: Double, yRadius: Double, span: Double) -> Double {
-                let offsets = [-0.55, -0.28, 0, 0.28, 0.55]
-                let hits = offsets.flatMap { xOffset in
-                    offsets.map { yOffset -> Bool in
-                        let x = centerX + xOffset * xRadius
-                        let y = centerY + yOffset * yRadius
-                        return isMaterial(image.brightness(x: x, y: y, span: span), at: x, y)
+            /// How many of 25 probes across a cell are material. With `atLeast`, a cell that cannot reach
+            /// it any more is given up early, and the count is then only known to be lower.
+            func materialHits(centerX: Double, centerY: Double, xRadius: Double, yRadius: Double, span: Double, atLeast: Int = 0) -> Int {
+                var hits = 0, index = 0
+                while index < 25 {
+                    let x = centerX + Self.probeOffset(index / 5) * xRadius
+                    let y = centerY + Self.probeOffset(index % 5) * yRadius
+                    index += 1
+                    if isMaterial(image.brightness(x: x, y: y, span: span), at: x, y) {
+                        hits += 1
+                    } else if index - hits > 25 - atLeast {
+                        return hits
                     }
-                }.filter(\.self).count
-                return Double(hits) / 25
+                }
+                return hits
+            }
+            func materialFraction(centerX: Double, centerY: Double, xRadius: Double, yRadius: Double, span: Double) -> Double {
+                Double(materialHits(centerX: centerX, centerY: centerY, xRadius: xRadius, yRadius: yRadius, span: span)) / 25
             }
 
             let interiorMaterial = materialFraction(
@@ -1788,7 +1834,7 @@ final class Open3DPCFrameDecoder {
                         materialScore: score
                     )
                 }
-                func cornerBlockScore(_ corner: Corner, horizontalModule: Double, verticalModule: Double) -> Double {
+                func cornerBlockHits(_ corner: Corner, horizontalModule: Double, verticalModule: Double) -> Int {
                     let marker = innerMarkerFrame(
                         for: corner,
                         horizontalModule: horizontalModule,
@@ -1798,16 +1844,17 @@ final class Open3DPCFrameDecoder {
                         horizontalFrameThickness: horizontalThickness,
                         verticalFrameThickness: verticalThickness
                     )
-                    return materialFraction(
+                    return materialHits(
                         centerX: marker.midX,
                         centerY: marker.midY,
                         xRadius: horizontalModule * 0.34,
                         yRadius: verticalModule * 0.34,
-                        span: sampleSpan
+                        span: sampleSpan,
+                        atLeast: Self.markerHits
                     )
                 }
                 let measuredMarkerCandidates = corners.filter {
-                    cornerBlockScore($0, horizontalModule: measuredMx, verticalModule: measuredMy) >= 0.88
+                    cornerBlockHits($0, horizontalModule: measuredMx, verticalModule: measuredMy) >= Self.markerHits
                 }
                 let shapes = validationGates.shapes
                 // With the shapes known, each one is tried at the module its own frame gives, so a module
@@ -1825,7 +1872,7 @@ final class Open3DPCFrameDecoder {
                 }
                 let measuredMarker = measuredMarkerCandidates.count == 1 ? measuredMarkerCandidates.first : nil
                 let measuredMarkerScore = measuredMarker.map {
-                    cornerBlockScore($0, horizontalModule: measuredMx, verticalModule: measuredMy)
+                    Double(cornerBlockHits($0, horizontalModule: measuredMx, verticalModule: measuredMy)) / 25
                 }
                 diagnostics = StructuralDiagnostics(
                     interiorBackgroundScore: interiorBackground,
@@ -1918,7 +1965,7 @@ final class Open3DPCFrameDecoder {
                         continue
                     }
                     let markerCandidates = corners.filter {
-                        cornerBlockScore($0, horizontalModule: horizontalModule, verticalModule: verticalModule) >= 0.88
+                        cornerBlockHits($0, horizontalModule: horizontalModule, verticalModule: verticalModule) >= Self.markerHits
                     }
                     guard markerCandidates.count == 1,
                           let marker = markerCandidates.first,
@@ -1926,7 +1973,7 @@ final class Open3DPCFrameDecoder {
                         recordRejection("corner marker does not agree with measured frame scale", .markerDisagreesWithScale, priority: 5)
                         continue
                     }
-                    let markerScore = cornerBlockScore(marker, horizontalModule: horizontalModule, verticalModule: verticalModule)
+                    let markerScore = Double(cornerBlockHits(marker, horizontalModule: horizontalModule, verticalModule: verticalModule)) / 25
                     let markerRow = marker.yDirection > 0 ? 0 : rows - 1
                     let markerColumn = marker.xDirection > 0 ? 0 : columns - 1
                     func point(_ corner: Corner, xInset: Double, yInset: Double) -> (Double, Double) {
@@ -2117,15 +2164,12 @@ final class Open3DPCFrameDecoder {
             return .init(id: fixture.id, stage: .sampling, geometry: nil, payload: nil, detail: "invalid fixture raster")
         }
         let sampleMark = CFAbsoluteTimeGetCurrent()
-        let sampling = sampledMatricesOnEitherAxis(
-            from: Raster(
-                bytes: fixture.rgba,
-                width: fixture.width,
-                height: fixture.height,
-                bytesPerRow: fixture.width * 4
-            ),
-            validationGates: validationGates
-        )
+        guard let raster = Raster(
+            data: fixture.rgba as CFData, width: fixture.width, height: fixture.height, bytesPerRow: fixture.width * 4
+        ) else {
+            return .init(id: fixture.id, stage: .sampling, geometry: nil, payload: nil, detail: "invalid fixture raster")
+        }
+        let sampling = withExtendedLifetime(raster) { sampledMatricesOnEitherAxis(from: raster, validationGates: validationGates) }
         let sampleMilliseconds = (CFAbsoluteTimeGetCurrent() - sampleMark) * 1_000
         guard let sampled = sampling.matrices.first else {
             let stage: Stage = sampling.reason == .ambiguousCellConfidence ? .ambiguousCell : .sampling
@@ -2338,14 +2382,18 @@ final class Open3DPCFrameDecoder {
             // One vote per tile, at its centre, from tiles that saw both classes. A tile covering
             // only background has no opinion about where the boundary lies and must not supply one.
             let tiles = 4
+            var lows = [Double](repeating: .infinity, count: tiles * tiles)
+            var highs = [Double](repeating: -.infinity, count: tiles * tiles)
+            for sample in samples {
+                let tile = Int(sample.y * Double(tiles)) * tiles + Int(sample.x * Double(tiles))
+                if sample.value < lows[tile] { lows[tile] = sample.value }
+                if sample.value > highs[tile] { highs[tile] = sample.value }
+            }
             var points: [(x: Double, y: Double, threshold: Double)] = []
             for tileRow in 0..<tiles {
                 for tileColumn in 0..<tiles {
-                    let inside = samples.filter {
-                        Int($0.x * Double(tiles)) == tileColumn && Int($0.y * Double(tiles)) == tileRow
-                    }
-                    guard let low = inside.map(\.value).min(), let high = inside.map(\.value).max(),
-                          high - low >= globalContrast * 0.5 else { continue }
+                    let low = lows[tileRow * tiles + tileColumn], high = highs[tileRow * tiles + tileColumn]
+                    guard high - low >= globalContrast * 0.5 else { continue }
                     points.append((
                         (Double(tileColumn) + 0.5) / Double(tiles),
                         (Double(tileRow) + 0.5) / Double(tiles),
@@ -2394,9 +2442,10 @@ final class Open3DPCFrameDecoder {
         /// Clamped well inside the observed range: a plane fitted to a handful of tiles must never
         /// extrapolate past the point where everything, or nothing, is material.
         func callAsFunction(_ x: Double, _ y: Double) -> Double {
-            guard isGraded else { return base }
+            if perX == 0 && perY == 0 { return base }
             let value = base + perX * (x / width) + perY * (y / height)
-            return min(max(value, minimum + contrast * 0.2), maximum - contrast * 0.2)
+            let lowest = minimum + contrast * 0.2, highest = maximum - contrast * 0.2
+            return value < lowest ? lowest : value > highest ? highest : value
         }
     }
 
@@ -2407,13 +2456,33 @@ final class Open3DPCFrameDecoder {
         case chromatic
     }
 
+    /// A view of RGBA pixels. `brightness` runs hundreds of thousands of times a frame, also in an app built
+    /// without optimisation, where every closure, iterator and generic call costs: hence the plain pointer and
+    /// the `while` loops here and in `ContourQuads`.
     private struct Raster {
-        let bytes: Data
+        /// Keeps the memory alive; whoever calls the sampler holds the raster until it returns.
+        private let owner: AnyObject
+        private let base: UnsafePointer<UInt8>
         let width: Int
         let height: Int
         let bytesPerRow: Int
         /// Defaulted, so every existing construction site keeps the projection it always had.
         var axis: MaterialAxis = .achromatic
+
+        init?(data: CFData, width: Int, height: Int, bytesPerRow: Int) {
+            guard width > 0, height > 0, bytesPerRow >= width * 4, let base = CFDataGetBytePtr(data),
+                  CFDataGetLength(data) >= (height - 1) * bytesPerRow + width * 4 else { return nil }
+            self.init(owner: data, base: base, width: width, height: height, bytesPerRow: bytesPerRow, axis: .achromatic)
+        }
+
+        private init(owner: AnyObject, base: UnsafePointer<UInt8>, width: Int, height: Int, bytesPerRow: Int, axis: MaterialAxis) {
+            self.owner = owner
+            self.base = base
+            self.width = width
+            self.height = height
+            self.bytesPerRow = bytesPerRow
+            self.axis = axis
+        }
 
         /// Puts the chromatic projection where a brightness separation of comparable quality would
         /// sit on the same scale, rather than leaving it clustered around zero where a gate written
@@ -2424,48 +2493,51 @@ final class Open3DPCFrameDecoder {
         /// The same bytes, read as though material meant something else. No copy: the projection is
         /// applied per sample, and a raster is only ever re-viewed after its own axis found nothing.
         func on(_ axis: MaterialAxis) -> Raster {
-            Raster(bytes: bytes, width: width, height: height, bytesPerRow: bytesPerRow, axis: axis)
+            Raster(owner: owner, base: base, width: width, height: height, bytesPerRow: bytesPerRow, axis: axis)
         }
 
         /// `CGImage` byte rows are top-down; perspective-correction output is sampled in that
         /// same visual coordinate system so protocol row zero is its top row.
         func brightness(x: Double, y: Double, span: Double, minimumHalf: Int = 1) -> Double {
-            let half = max(minimumHalf, Int(span / 2))
-            let centerX = min(max(Int(x.rounded()), 0), width - 1)
-            let centerY = min(max(Int(y.rounded()), 0), height - 1)
-            let rows = max(0, centerY - half)...min(height - 1, centerY + half)
-            let columns = max(0, centerX - half)...min(width - 1, centerX + half)
-            switch axis {
-            case .achromatic:
+            let wanted = Int(span / 2)
+            let half = wanted > minimumHalf ? wanted : minimumHalf
+            let roundedX = Int(x.rounded()), roundedY = Int(y.rounded())
+            let centerX = roundedX < 0 ? 0 : roundedX > width - 1 ? width - 1 : roundedX
+            let centerY = roundedY < 0 ? 0 : roundedY > height - 1 ? height - 1 : roundedY
+            let left = centerX > half ? centerX - half : 0
+            let right = centerX + half < width ? centerX + half : width - 1
+            let bottom = centerY + half < height ? centerY + half : height - 1
+            var row = centerY > half ? centerY - half : 0
+            let samples = (right - left + 1) * (bottom - row + 1)
+            var total = 0
+            if axis == .achromatic {
                 // Deliberately integer and deliberately unchanged: a frame that decodes today must
                 // decode to the same bits, down to the last rounding, after this axis existed.
-                var total = 0
-                var samples = 0
-                for row in rows {
-                    for column in columns {
-                        let index = row * bytesPerRow + column * 4
-                        total += Int(bytes[index]) + Int(bytes[index + 1]) + Int(bytes[index + 2])
-                        samples += 3
+                while row <= bottom {
+                    var pixel = base + (row * bytesPerRow + left * 4)
+                    let end = pixel + (right - left) * 4
+                    while pixel <= end {
+                        total += Int(pixel[0]) + Int(pixel[1]) + Int(pixel[2])
+                        pixel += 4
                     }
+                    row += 1
                 }
-                return samples > 0 ? Double(total) / Double(samples) : 0
-            case .chromatic:
-                var total = 0.0
-                var samples = 0
-                for row in rows {
-                    for column in columns {
-                        let index = row * bytesPerRow + column * 4
-                        let red = Double(bytes[index])
-                        let green = Double(bytes[index + 1])
-                        let blue = Double(bytes[index + 2])
-                        total += Self.chromaticBase + Self.chromaticGain * (green - (red + blue) / 2)
-                        samples += 1
-                    }
-                }
-                return samples > 0 ? total / Double(samples) : 0
+                return Double(total) / Double(samples * 3)
             }
+            while row <= bottom {
+                var pixel = base + (row * bytesPerRow + left * 4)
+                let end = pixel + (right - left) * 4
+                while pixel <= end {
+                    total += 2 * Int(pixel[1]) - Int(pixel[0]) - Int(pixel[2])
+                    pixel += 4
+                }
+                row += 1
+            }
+            return (Self.chromaticBase * Double(samples) + Self.chromaticGain / 2 * Double(total)) / Double(samples)
         }
 
+        /// A part of the same pixels. No copy, and the same projection: a crop that disagreed with its
+        /// parent about what material means would measure one code by two definitions.
         func cropped(to rect: CGRect) -> Raster? {
             let crop = rect.integral.intersection(CGRect(x: 0, y: 0, width: width, height: height))
             guard !crop.isNull,
@@ -2475,17 +2547,9 @@ final class Open3DPCFrameDecoder {
                   let cropHeight = Int(exactly: crop.height),
                   cropWidth >= 8,
                   cropHeight >= 8 else { return nil }
-            let rowWidth = cropWidth * 4
-            var output = Data()
-            output.reserveCapacity(rowWidth * cropHeight)
-            for row in y..<(y + cropHeight) {
-                let start = row * bytesPerRow + x * 4
-                output.append(bytes[start..<(start + rowWidth)])
-            }
-            // The crop inherits the projection: a crop that disagreed with its parent about what
-            // material means would measure one code by two definitions.
             return Raster(
-                bytes: output, width: cropWidth, height: cropHeight, bytesPerRow: rowWidth, axis: axis
+                owner: owner, base: base + (y * bytesPerRow + x * 4),
+                width: cropWidth, height: cropHeight, bytesPerRow: bytesPerRow, axis: axis
             )
         }
     }
@@ -2499,7 +2563,7 @@ final class Open3DPCFrameDecoder {
             return nil
         }
         return Raster(
-            bytes: data as Data,
+            data: data,
             width: cgImage.width,
             height: cgImage.height,
             bytesPerRow: cgImage.bytesPerRow

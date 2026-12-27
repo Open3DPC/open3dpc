@@ -27,13 +27,20 @@ final class ContourQuads {
     private let thresholdOffset = 4
     private let maximumRegions = 96
 
-    private var gray: [UInt8] = []
+    // Plain memory and `while` loops: these passes go over every pixel several times a frame, and an app's
+    // debug build compiles the package without optimisation, where arrays, ranges and closures cost most.
+    private var capacity = 0, integralCapacity = 0
+    private var gray = UnsafeMutablePointer<UInt8>.allocate(capacity: 0)
     /// 0 background of the mask, 1 darker than its neighbourhood, 2 lighter.
-    private var labels: [UInt8] = []
-    private var parents: [Int32] = []
-    private var boxes: [Int32] = []
-    private var slots: [Int32] = []
-    private var integral: [Int32] = []
+    private var labels = UnsafeMutablePointer<UInt8>.allocate(capacity: 0)
+    private var parents = UnsafeMutablePointer<Int32>.allocate(capacity: 0)
+    private var boxes = UnsafeMutablePointer<Int32>.allocate(capacity: 0)
+    private var slots = UnsafeMutablePointer<Int32>.allocate(capacity: 0)
+    private var integral = UnsafeMutablePointer<Int32>.allocate(capacity: 0)
+
+    deinit {
+        gray.deallocate(); labels.deallocate(); parents.deallocate(); boxes.deallocate(); slots.deallocate(); integral.deallocate()
+    }
 
     private init(
         minimumSize: Double, maximumObservations: Int, quadratureTolerance: Double, radiusDivisor: Int, globalPass: Bool
@@ -91,67 +98,108 @@ final class ContourQuads {
     }
 
     private func reserve(_ width: Int, _ height: Int) {
-        let size = width * height
-        if gray.count < size {
-            gray = Array(repeating: 0, count: size)
-            labels = gray
-            parents = Array(repeating: 0, count: size)
-            slots = parents
-            boxes = Array(repeating: 0, count: size * 4)
+        func grown<T: BinaryInteger>(_ old: UnsafeMutablePointer<T>, _ count: Int) -> UnsafeMutablePointer<T> {
+            old.deallocate()
+            let new = UnsafeMutablePointer<T>.allocate(capacity: count)
+            new.initialize(repeating: 0, count: count)
+            return new
         }
-        if integral.count < (width + 1) * (height + 1) { integral = Array(repeating: 0, count: (width + 1) * (height + 1)) }
+        let size = width * height
+        if capacity < size {
+            capacity = size
+            gray = grown(gray, size); labels = grown(labels, size)
+            parents = grown(parents, size); slots = grown(slots, size); boxes = grown(boxes, size * 4)
+        }
+        if integralCapacity < (width + 1) * (height + 1) {
+            integralCapacity = (width + 1) * (height + 1)
+            integral = grown(integral, integralCapacity)
+        }
     }
 
     private func downscale(_ luma: UnsafePointer<UInt8>, _ bytesPerRow: Int, _ factor: Int, _ width: Int, _ height: Int) {
-        let area = factor * factor
-        gray.withUnsafeMutableBufferPointer { gray in
-            for y in 0..<height {
-                for x in 0..<width {
-                    var total = 0
-                    for row in 0..<factor {
-                        let offset = (y * factor + row) * bytesPerRow + x * factor
-                        for column in 0..<factor { total += Int(luma[offset + column]) }
-                    }
-                    gray[y * width + x] = UInt8(total / area)
+        var y = 0, out = gray
+        if factor == 1 {
+            while y < height { memcpy(gray + y * width, luma + y * bytesPerRow, width); y += 1 }
+            return
+        }
+        if factor == 2 {
+            while y < height {
+                var upper = luma + 2 * y * bytesPerRow, x = 0
+                while x < width {
+                    let total = Int(upper[0]) + Int(upper[1]) + Int(upper[bytesPerRow]) + Int(upper[bytesPerRow + 1])
+                    out[x] = UInt8(truncatingIfNeeded: total >> 2)
+                    upper += 2
+                    x += 1
                 }
+                out += width
+                y += 1
             }
+            return
+        }
+        let area = factor * factor, nextRow = bytesPerRow - factor
+        while y < height {
+            var block = luma + y * factor * bytesPerRow, x = 0
+            while x < width {
+                var total = 0, pixel = block, row = 0
+                while row < factor {
+                    var column = 0
+                    while column < factor { total += Int(pixel.pointee); pixel += 1; column += 1 }
+                    pixel += nextRow
+                    row += 1
+                }
+                out.pointee = UInt8(truncatingIfNeeded: total / area)
+                out += 1
+                block += factor
+                x += 1
+            }
+            y += 1
         }
     }
 
     private func threshold(_ width: Int, _ height: Int) {
         let stride = width + 1, radius = max(7, min(width, height) / radiusDivisor), offset = thresholdOffset
-        integral.withUnsafeMutableBufferPointer { integral in
-            gray.withUnsafeBufferPointer { gray in
-                labels.withUnsafeMutableBufferPointer { labels in
-                    // The buffer is reused at other widths: its zero row and column have to be zero again.
-                    for x in 0...width { integral[x] = 0 }
-                    for y in 0..<height {
-                        var row: Int32 = 0
-                        integral[(y + 1) * stride] = 0
-                        for x in 0..<width {
-                            row += Int32(gray[y * width + x])
-                            integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + row
-                        }
-                    }
-                    for y in 0..<height {
-                        let y0 = max(y - radius, 0), y1 = min(y + radius + 1, height)
-                        for x in 0..<width {
-                            let x0 = max(x - radius, 0), x1 = min(x + radius + 1, width)
-                            let sum = Int(integral[y1 * stride + x1] - integral[y0 * stride + x1]
-                                - integral[y1 * stride + x0] + integral[y0 * stride + x0])
-                            let area = (x1 - x0) * (y1 - y0), value = Int(gray[y * width + x]) * area
-                            labels[y * width + x] = value < sum - offset * area ? 1 : value > sum + offset * area ? 2 : 0
-                        }
-                    }
-                }
+        let gray = gray, labels = labels, integral = integral
+        // The buffer is reused at other widths: its zero row and column have to be zero again.
+        var x = 0, y = 0
+        while x <= width { integral[x] = 0; x += 1 }
+        while y < height {
+            let above = integral + y * stride, current = above + stride, source = gray + y * width
+            var row: Int32 = 0
+            current[0] = 0
+            x = 0
+            while x < width {
+                row &+= Int32(source[x])
+                current[x + 1] = above[x + 1] &+ row
+                x += 1
             }
+            y += 1
+        }
+        y = 0
+        while y < height {
+            let y0 = y > radius ? y - radius : 0, y1 = y + radius + 1 < height ? y + radius + 1 : height
+            let upper = integral + y0 * stride, lower = integral + y1 * stride
+            let source = gray + y * width, target = labels + y * width
+            x = 0
+            while x < width {
+                let x0 = x > radius ? x - radius : 0, x1 = x + radius + 1 < width ? x + radius + 1 : width
+                let sum = Int(lower[x1] &- upper[x1] &- lower[x0] &+ upper[x0])
+                let area = (x1 - x0) * (y1 - y0), value = Int(source[x]) * area
+                target[x] = value < sum - offset * area ? 1 : value > sum + offset * area ? 2 : 0
+                x += 1
+            }
+            y += 1
         }
     }
 
     /// Otsu over the crop: on a code that fills it, the two materials are the two populations.
     private func globalThreshold(_ count: Int) {
+        let gray = gray, labels = labels
         var histogram = [Int](repeating: 0, count: 256)
-        gray.withUnsafeBufferPointer { gray in for index in 0..<count { histogram[Int(gray[index])] += 1 } }
+        histogram.withUnsafeMutableBufferPointer { buffer in
+            let histogram = buffer.baseAddress!
+            var index = 0
+            while index < count { histogram[Int(gray[index])] += 1; index += 1 }
+        }
         let total = histogram.indices.reduce(0.0) { $0 + Double($1 * histogram[$1]) }
         var below = 0, sumBelow = 0.0, best = 0.0, split = 128
         for level in 0..<256 {
@@ -162,7 +210,8 @@ final class ContourQuads {
             let between = Double(below) * Double(count - below) * difference * difference
             if between > best { best = between; split = level }
         }
-        for index in 0..<count { labels[index] = Int(gray[index]) <= split ? 1 : 2 }
+        var index = 0
+        while index < count { labels[index] = Int(gray[index]) <= split ? 1 : 2; index += 1 }
     }
 
     /// One region's silhouette: the first and last pixel of every row and column of its box.
@@ -174,100 +223,128 @@ final class ContourQuads {
     /// Union-find, 8-connected: a thin frame on a slant touches itself only at corners. One pass joins,
     /// one measures every root's box, one fills the silhouettes of the regions worth a look.
     private func regions(_ width: Int, _ height: Int, _ minimumSide: Int) -> [Region] {
-        let size = width * height
-        var regions: [Region] = []
-        labels.withUnsafeBufferPointer { labels in
-            parents.withUnsafeMutableBufferPointer { parents in
-                boxes.withUnsafeMutableBufferPointer { boxes in
-                    slots.withUnsafeMutableBufferPointer { slots in
-                        @inline(__always) func find(_ index: Int) -> Int {
-                            var node = index
-                            while Int(parents[node]) != node {
-                                parents[node] = parents[Int(parents[node])]
-                                node = Int(parents[node])
-                            }
-                            return node
-                        }
-                        for y in 0..<height {
-                            for x in 0..<width {
-                                let index = y * width + x, mask = labels[index]
-                                parents[index] = Int32(index)
-                                if mask == 0 { continue }
-                                // Whichever neighbour matches, what it touches was joined when it was visited.
-                                if y > 0, labels[index - width] == mask {
-                                    parents[index] = Int32(find(index - width))
-                                    continue
-                                }
-                                let west = x > 0 && labels[index - 1] == mask
-                                let northEast = y > 0 && x < width - 1 && labels[index - width + 1] == mask
-                                let northWest = !west && y > 0 && x > 0 && labels[index - width - 1] == mask
-                                if west { parents[index] = Int32(find(index - 1)) }
-                                else if northWest { parents[index] = Int32(find(index - width - 1)) }
-                                guard northEast else { continue }
-                                if west || northWest {
-                                    let a = find(index), b = find(index - width + 1)
-                                    if a != b { parents[max(a, b)] = Int32(min(a, b)) }
-                                } else {
-                                    parents[index] = Int32(find(index - width + 1))
-                                }
-                            }
-                        }
-                        var roots: [Int] = []
-                        for y in 0..<height {
-                            for x in 0..<width {
-                                let index = y * width + x
-                                if labels[index] == 0 { continue }
-                                let root = find(index), at = root * 4
-                                if root == index {
-                                    boxes[at] = Int32(x); boxes[at + 1] = Int32(y); boxes[at + 2] = Int32(x); boxes[at + 3] = Int32(y)
-                                    roots.append(root)
-                                } else {
-                                    if x < boxes[at] { boxes[at] = Int32(x) }
-                                    if x > boxes[at + 2] { boxes[at + 2] = Int32(x) }
-                                    boxes[at + 3] = Int32(y)
-                                }
-                            }
-                        }
-                        var kept: [(root: Int, width: Int, height: Int)] = []
-                        for root in roots {
-                            let w = Int(boxes[root * 4 + 2] - boxes[root * 4]) + 1
-                            let h = Int(boxes[root * 4 + 3] - boxes[root * 4 + 1]) + 1
-                            if max(w, h) >= minimumSide, min(w, h) >= 3, !(w >= width - 1 && h >= height - 1) { kept.append((root, w, h)) }
-                        }
-                        // Ties keep scan order, as the Kotlin reader's stable sort does.
-                        kept.sort {
-                            let a = $0.width * $0.height, b = $1.width * $1.height
-                            return a != b ? a > b : $0.root < $1.root
-                        }
-                        for index in 0..<size { slots[index] = -1 }
-                        for (slot, item) in kept.prefix(maximumRegions).enumerated() {
-                            slots[item.root] = Int32(slot)
-                            regions.append(Region(
-                                minX: Int(boxes[item.root * 4]), minY: Int(boxes[item.root * 4 + 1]),
-                                rowFirst: Array(repeating: -1, count: item.height), rowLast: Array(repeating: 0, count: item.height),
-                                columnFirst: Array(repeating: -1, count: item.width), columnLast: Array(repeating: 0, count: item.width)
-                            ))
-                        }
-                        regions.withUnsafeMutableBufferPointer { regions in
-                            for y in 0..<height {
-                                for x in 0..<width {
-                                    let index = y * width + x
-                                    if labels[index] == 0 { continue }
-                                    let slot = Int(slots[find(index)])
-                                    if slot < 0 { continue }
-                                    let row = y - regions[slot].minY, column = x - regions[slot].minX
-                                    if regions[slot].rowFirst[row] < 0 { regions[slot].rowFirst[row] = Int32(x) }
-                                    regions[slot].rowLast[row] = Int32(x)
-                                    if regions[slot].columnFirst[column] < 0 { regions[slot].columnFirst[column] = Int32(y) }
-                                    regions[slot].columnLast[column] = Int32(y)
-                                }
-                            }
-                        }
-                    }
+        let labels = labels, parents = parents, boxes = boxes, slots = slots
+        @inline(__always) func find(_ index: Int) -> Int {
+            var node = index, parent = Int(parents[node])
+            while parent != node {
+                let above = parents[parent]
+                parents[node] = above
+                node = Int(above)
+                parent = Int(parents[node])
+            }
+            return node
+        }
+        var index = 0, x = 0, y = 0
+        while y < height {
+            index = y * width - 1
+            x = -1
+            while x < width - 1 {
+                x += 1; index += 1
+                let mask = labels[index]
+                parents[index] = Int32(truncatingIfNeeded: index)
+                if mask == 0 { continue }
+                // Whichever neighbour matches, what it touches was joined when it was visited.
+                if y > 0, labels[index - width] == mask {
+                    parents[index] = Int32(truncatingIfNeeded: find(index - width))
+                    continue
+                }
+                let west = x > 0 && labels[index - 1] == mask
+                let northEast = y > 0 && x < width - 1 && labels[index - width + 1] == mask
+                let northWest = !west && y > 0 && x > 0 && labels[index - width - 1] == mask
+                if west { parents[index] = Int32(truncatingIfNeeded: find(index - 1)) }
+                else if northWest { parents[index] = Int32(truncatingIfNeeded: find(index - width - 1)) }
+                guard northEast else { continue }
+                if west || northWest {
+                    let a = find(index), b = find(index - width + 1)
+                    if a < b { parents[b] = Int32(truncatingIfNeeded: a) } else if b < a { parents[a] = Int32(truncatingIfNeeded: b) }
+                } else {
+                    parents[index] = Int32(truncatingIfNeeded: find(index - width + 1))
                 }
             }
+            y += 1
         }
-        return regions
+        var roots: [Int] = []
+        index = 0; y = 0
+        while y < height {
+            let row = Int32(truncatingIfNeeded: y)
+            x = 0
+            while x < width {
+                if labels[index] != 0 {
+                    let root = find(index), box = boxes + root * 4, column = Int32(truncatingIfNeeded: x)
+                    if root == index {
+                        box[0] = column; box[1] = row; box[2] = column; box[3] = row
+                        roots.append(root)
+                    } else {
+                        if column < box[0] { box[0] = column }
+                        if column > box[2] { box[2] = column }
+                        box[3] = row
+                    }
+                }
+                slots[index] = -1
+                x += 1; index += 1
+            }
+            y += 1
+        }
+        var kept: [(root: Int, width: Int, height: Int)] = []
+        for root in roots {
+            let box = boxes + root * 4
+            let w = Int(box[2] - box[0]) + 1, h = Int(box[3] - box[1]) + 1
+            if w < minimumSide && h < minimumSide { continue }
+            if w >= 3, h >= 3, !(w >= width - 1 && h >= height - 1) { kept.append((root, w, h)) }
+        }
+        // Ties keep scan order, as the Kotlin reader's stable sort does.
+        kept.sort {
+            let a = $0.width * $0.height, b = $1.width * $1.height
+            return a != b ? a > b : $0.root < $1.root
+        }
+        kept = Array(kept.prefix(maximumRegions))
+
+        // The silhouettes of all regions in one block: a region's four lists, then the next region's.
+        let length = kept.reduce(0) { $0 + 2 * ($1.width + $1.height) }
+        let edges = UnsafeMutablePointer<Int32>.allocate(capacity: length)
+        edges.initialize(repeating: -1, count: length)
+        defer { edges.deallocate() }
+        let starts = UnsafeMutablePointer<Int>.allocate(capacity: kept.count * 5)
+        defer { starts.deallocate() }
+        var start = 0
+        for (slot, item) in kept.enumerated() {
+            let entry = starts + slot * 5
+            entry[0] = start
+            entry[1] = Int(boxes[item.root * 4]); entry[2] = Int(boxes[item.root * 4 + 1])
+            entry[3] = item.width; entry[4] = item.height
+            slots[item.root] = Int32(slot)
+            start += 2 * (item.width + item.height)
+        }
+        index = 0; y = 0
+        while y < height && !kept.isEmpty {
+            x = 0
+            while x < width {
+                if labels[index] != 0 {
+                    let slot = Int(slots[find(index)])
+                    if slot >= 0 {
+                        let entry = starts + slot * 5
+                        let rows = edges + entry[0], rowCount = entry[4], columnCount = entry[3]
+                        let row = y - entry[2], column = x - entry[1]
+                        let columns = rows + 2 * rowCount
+                        if rows[row] < 0 { rows[row] = Int32(truncatingIfNeeded: x) }
+                        rows[rowCount + row] = Int32(truncatingIfNeeded: x)
+                        if columns[column] < 0 { columns[column] = Int32(truncatingIfNeeded: y) }
+                        columns[columnCount + column] = Int32(truncatingIfNeeded: y)
+                    }
+                }
+                x += 1; index += 1
+            }
+            y += 1
+        }
+        return kept.indices.map { slot in
+            let entry = starts + slot * 5, rows = edges + entry[0], columns = rows + 2 * entry[4]
+            func list(_ from: UnsafeMutablePointer<Int32>, _ count: Int) -> [Int32] { Array(UnsafeBufferPointer(start: from, count: count)) }
+            return Region(
+                minX: entry[1], minY: entry[2],
+                rowFirst: list(rows, entry[4]), rowLast: list(rows + entry[4], entry[4]),
+                columnFirst: list(columns, entry[3]), columnLast: list(columns + entry[3], entry[3])
+            )
+        }
     }
 
     private func quad(_ region: Region, _ width: Int, _ height: Int) -> (corners: [CGPoint], score: Double)? {
@@ -329,16 +406,26 @@ final class ContourQuads {
 
     /// Andrew's chain. The points arrive sorted by row, then column.
     private static func convexHull(_ points: [CGPoint]) -> [CGPoint] {
-        var hull: [CGPoint] = []
-        func add(_ point: CGPoint, atLeast lower: Int) {
-            while hull.count >= lower, cross(hull[hull.count - 2], hull[hull.count - 1], point) <= 0 { hull.removeLast() }
-            hull.append(point)
+        guard points.count > 1 else { return [] }
+        return points.withUnsafeBufferPointer { buffer in
+            let points = buffer.baseAddress!, total = buffer.count
+            let hull = UnsafeMutablePointer<CGPoint>.allocate(capacity: 2 * total)
+            defer { hull.deallocate() }
+            var count = 0, index = 0
+            while index < total {
+                while count >= 2, cross(hull[count - 2], hull[count - 1], points[index]) <= 0 { count -= 1 }
+                hull[count] = points[index]
+                count += 1; index += 1
+            }
+            let lower = count + 1
+            index = total - 2
+            while index >= 0 {
+                while count >= lower, cross(hull[count - 2], hull[count - 1], points[index]) <= 0 { count -= 1 }
+                hull[count] = points[index]
+                count += 1; index -= 1
+            }
+            return Array(UnsafeBufferPointer(start: hull, count: count - 1))
         }
-        for point in points { add(point, atLeast: 2) }
-        let lower = hull.count + 1
-        for point in points.dropLast().reversed() { add(point, atLeast: lower) }
-        hull.removeLast()
-        return hull
     }
 
     /// Four sides of a convex polygon: the vertex that costs the least area goes first, and it is
@@ -393,11 +480,17 @@ final class ContourQuads {
         guard length >= 3 else { return nil }
         let ux = Double(b.x - a.x) / length, uy = Double(b.y - a.y) / length
         var count = 0.0, sumX = 0.0, sumY = 0.0, xx = 0.0, xy = 0.0, yy = 0.0
-        for point in outline {
-            let x = Double(point.x), y = Double(point.y), dx = x - Double(a.x), dy = y - Double(a.y)
-            let along = dx * ux + dy * uy
-            if along < 0.12 * length || along > 0.88 * length || abs(dy * ux - dx * uy) > tolerance { continue }
-            count += 1; sumX += x; sumY += y; xx += x * x; xy += x * y; yy += y * y
+        let ax = Double(a.x), ay = Double(a.y), first = 0.12 * length, last = 0.88 * length
+        outline.withUnsafeBufferPointer { buffer in
+            guard var point = buffer.baseAddress else { return }
+            let end = point + buffer.count
+            while point < end {
+                let x = Double(point.pointee.x), y = Double(point.pointee.y), dx = x - ax, dy = y - ay
+                point += 1
+                let along = dx * ux + dy * uy, off = dy * ux - dx * uy
+                if along < first || along > last || off > tolerance || off < -tolerance { continue }
+                count += 1; sumX += x; sumY += y; xx += x * x; xy += x * y; yy += y * y
+            }
         }
         guard count >= 4 else { return nil }
         let meanX = sumX / count, meanY = sumY / count

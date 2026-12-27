@@ -163,7 +163,8 @@ internal object LatticeSampler {
                 val fraction = crossFrom + span * index / (samples + 1)
                 val x = if (vertical) position else width * fraction
                 val y = if (vertical) height * fraction else position
-                if (material(x, y, probeSpan, materialIsLight)) hits++
+                // No use is made of a line under 0.60, 9 of the 15: with 7 misses it is not looked at further.
+                if (material(x, y, probeSpan, materialIsLight)) hits++ else if (index - hits > MOST_LINE_MISSES) return 0.0
             }
             return hits.toDouble() / samples
         }
@@ -362,6 +363,9 @@ internal object LatticeSampler {
     private val CORNERS = listOf(Corner(0, 1.0, 1.0), Corner(1, -1.0, 1.0), Corner(2, -1.0, -1.0), Corner(3, 1.0, -1.0))
     private val CORNER_ORIGINS = listOf(0.0 to 0.0, 1.0 to 0.0, 1.0 to 1.0, 0.0 to 1.0)
     private val FRACTION_OFFSETS = doubleArrayOf(-0.55, -0.28, 0.0, 0.28, 0.55)
+    /** Of the 25 probes of a corner, those that make it a marker: 0.88. */
+    private const val MARKER_HITS = 22
+    private const val MOST_LINE_MISSES = 6
     private val NEAR_EDGE_FRACTIONS = doubleArrayOf(0.25, 0.35, 0.45)
     private val FAR_EDGE_FRACTIONS = doubleArrayOf(0.55, 0.65, 0.75)
 
@@ -389,12 +393,15 @@ internal object LatticeSampler {
         for (materialIsLight in booleanArrayOf(false, true)) {
             fun isMaterial(brightness: Double, x: Double, y: Double) = if (materialIsLight) brightness > field(x, y) else brightness < field(x, y)
 
-            fun materialFraction(centerX: Double, centerY: Double, xRadius: Double, yRadius: Double, span: Double): Double {
+            // With atLeast, a cell that cannot reach that many of its 25 probes any more is given up early.
+            fun materialFraction(centerX: Double, centerY: Double, xRadius: Double, yRadius: Double, span: Double, atLeast: Int = 0): Double {
                 var hits = 0
+                var seen = 0
                 for (xOffset in FRACTION_OFFSETS) for (yOffset in FRACTION_OFFSETS) {
                     val x = centerX + xOffset * xRadius
                     val y = centerY + yOffset * yRadius
-                    if (isMaterial(image.brightness(x, y, span), x, y)) hits++
+                    seen++
+                    if (isMaterial(image.brightness(x, y, span), x, y)) hits++ else if (seen - hits > 25 - atLeast) return hits.toDouble() / 25
                 }
                 return hits.toDouble() / 25
             }
@@ -601,7 +608,7 @@ internal object LatticeSampler {
                 fun cornerBlockScore(corner: Corner, horizontalModule: Double, verticalModule: Double): Double {
                     val markerX = if (corner.xDirection > 0) horizontalThickness else width - horizontalThickness - horizontalModule
                     val markerY = if (corner.yDirection > 0) verticalThickness else height - verticalThickness - verticalModule
-                    return materialFraction(markerX + horizontalModule / 2, markerY + verticalModule / 2, horizontalModule * 0.34, verticalModule * 0.34, sampleSpan)
+                    return materialFraction(markerX + horizontalModule / 2, markerY + verticalModule / 2, horizontalModule * 0.34, verticalModule * 0.34, sampleSpan, MARKER_HITS)
                 }
                 val measuredMarkerCandidates = CORNERS.filter { cornerBlockScore(it, measuredMx, measuredMy) >= 0.88 }
                 val shapes = gates.shapes

@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import XCTest
 @testable import Open3DPCKit
@@ -100,6 +101,21 @@ struct Grey {
         var data = Data(capacity: pixels.count * 4)
         for p in pixels { data.append(contentsOf: [p, p, p, 255]) }
         return data
+    }
+
+    /// A camera frame of it, without colour.
+    var pixelBuffer: CVPixelBuffer {
+        var created: CVPixelBuffer?
+        let width = width & ~1, height = height & ~1
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary, &created)
+        let buffer = created!
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+        let luma = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<height { for x in 0..<width { luma[y * CVPixelBufferGetBytesPerRowOfPlane(buffer, 0) + x] = pixels[y * self.width + x] } }
+        memset(CVPixelBufferGetBaseAddressOfPlane(buffer, 1)!, 128, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) * height / 2)
+        return buffer
     }
 
     var image: CGImage {
