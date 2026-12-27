@@ -78,5 +78,53 @@
   "w": 5,
   "twoSided": true,
   "mirrored": true
+ },
+ {
+  "file": "two-sided-number-100000-4x6.pgm",
+  "payload": "011000011010100000",
+  "h": 4,
+  "w": 6,
+  "twoSided": true,
+  "mirrored": false
+ },
+ {
+  "file": "two-sided-number-100000-4x6-behind.pgm",
+  "payload": "011000011010100000",
+  "h": 4,
+  "w": 6,
+  "twoSided": true,
+  "mirrored": true
+ },
+ {
+  "file": "two-sided-number-9999-5x5.pgm",
+  "payload": "10011100001111",
+  "h": 5,
+  "w": 5,
+  "twoSided": true,
+  "mirrored": false
+ },
+ {
+  "file": "two-sided-number-9999-5x5-behind.pgm",
+  "payload": "10011100001111",
+  "h": 5,
+  "w": 5,
+  "twoSided": true,
+  "mirrored": true
+ },
+ {
+  "file": "two-sided-number-100000-5x5.pgm",
+  "payload": "011000011010100000",
+  "h": 5,
+  "w": 5,
+  "twoSided": true,
+  "mirrored": false
+ },
+ {
+  "file": "two-sided-number-100000-5x5-behind.pgm",
+  "payload": "011000011010100000",
+  "h": 5,
+  "w": 5,
+  "twoSided": true,
+  "mirrored": true
  }
 ]

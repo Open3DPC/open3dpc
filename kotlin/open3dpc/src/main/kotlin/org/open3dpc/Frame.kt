@@ -2,6 +2,7 @@
 
 package org.open3dpc
 
+import java.nio.Buffer
 import java.nio.ByteBuffer
 
 /** A rectangle in frame pixels, before any display rotation. */
@@ -30,24 +31,54 @@ class Open3DPCFrame(
         /**
          * Copies the planes of an Android `YUV_420_888` image (`ImageProxy.planes`), with the strides the
          * device reports, so that the image can be closed at once. Width and height must be even.
+         *
+         * It allocates new arrays every time. For a camera, use one [Open3DPCFrameBuffer].
          */
         fun fromYuv420(
             width: Int, height: Int, y: ByteBuffer, yRowStride: Int,
             u: ByteBuffer, v: ByteBuffer, uvRowStride: Int, uvPixelStride: Int,
-        ): Open3DPCFrame {
-            val luma = ByteArray(width * height)
-            val chroma = ByteArray(width * (height / 2))
-            val source = y.duplicate()
+        ): Open3DPCFrame = Open3DPCFrameBuffer().fill(width, height, y.duplicate(), yRowStride, u, v, uvRowStride, uvPixelStride)
+    }
+}
+
+/**
+ * The memory of one camera's frames, used again for every frame: after the first frame of a size, [fill] allocates
+ * nothing. Keep one per camera and use it from the thread that reads.
+ */
+class Open3DPCFrameBuffer {
+    private var frame: Open3DPCFrame? = null
+
+    /**
+     * Copies the planes of an Android `YUV_420_888` image (`ImageProxy.planes`), with the strides the device
+     * reports, so that the image can be closed at once. Width and height must be even. The buffers' positions are
+     * as before when it returns.
+     *
+     * The frame is valid until the next call, which overwrites it: read it before, and do not keep it.
+     */
+    fun fill(
+        width: Int, height: Int, y: ByteBuffer, yRowStride: Int,
+        u: ByteBuffer, v: ByteBuffer, uvRowStride: Int, uvPixelStride: Int,
+    ): Open3DPCFrame {
+        val target = frame?.takeIf { it.width == width && it.height == height }
+            ?: Open3DPCFrame(ByteArray(width * height), width, height, width, ByteArray(width * (height / 2))).also { frame = it }
+        val luma = target.luma
+        val chroma = target.chroma!!
+        // As a Buffer: ByteBuffer has a position(Int) of its own only from Java 9 on, which old Android lacks.
+        val cursor: Buffer = y
+        val position = cursor.position()
+        try {
             for (row in 0 until height) {
-                source.position(row * yRowStride)
-                source.get(luma, row * width, width)
+                cursor.position(row * yRowStride)
+                y.get(luma, row * width, width)
             }
-            for (row in 0 until height / 2) for (column in 0 until width / 2) {
-                val at = row * uvRowStride + column * uvPixelStride
-                chroma[row * width + column * 2] = u.get(at)
-                chroma[row * width + column * 2 + 1] = v.get(at)
-            }
-            return Open3DPCFrame(luma, width, height, width, chroma)
+        } finally {
+            cursor.position(position)
         }
+        for (row in 0 until height / 2) for (column in 0 until width / 2) {
+            val at = row * uvRowStride + column * uvPixelStride
+            chroma[row * width + column * 2] = u.get(at)
+            chroma[row * width + column * 2 + 1] = v.get(at)
+        }
+        return target
     }
 }

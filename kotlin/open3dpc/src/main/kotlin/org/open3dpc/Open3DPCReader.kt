@@ -28,6 +28,25 @@ data class Open3DPCGeometry(val rows: Int, val columns: Int) {
 }
 
 /**
+ * Something in one frame that looked like a code, read or refused: for a debug screen.
+ *
+ * @property stage how far it got; [Open3DPCStage.Validated] when its checksum passed.
+ * @property rejection the gate that refused it; [Open3DPCRejection.None] when it passed, or when the stage itself is the reason.
+ * @property detail the same in words, with measured values. For people: the wording may change.
+ * @property corners where it is, as [Open3DPCReading.corners].
+ * @property trackId the same number for one candidate followed over consecutive frames.
+ * @property code the code, once its checksum passed, also one that this session does not accept.
+ * @property isAccepted whether the reader's options accept the code: its length, its shape and its frame.
+ */
+class Open3DPCObservation internal constructor(
+    val stage: Open3DPCStage, val rejection: Open3DPCRejection, val detail: String, val corners: List<FramePoint>,
+    val trackId: Long, val code: Open3DPCReading?, val isAccepted: Boolean,
+) {
+    /** What [Open3DPCReader.read] returns for it: the code when it is accepted. */
+    val reading: Open3DPCReading? get() = if (isAccepted) code else null
+}
+
+/**
  * Finds Open3DPC codes in camera frames and images.
  *
  * Use one reader per camera session, always from one thread: it follows codes between frames and keeps
@@ -43,21 +62,41 @@ class Open3DPCReader(
     private val geometries: Set<Open3DPCGeometry>? = null,
     private val requireTwoSided: Boolean = false,
 ) {
+    private var lengthsByGeometry: Map<Open3DPCGeometry, Set<Int>>? = null
+
+    /** A session that accepts these shapes, each with its own payload lengths. */
+    constructor(payloadLengthsByGeometry: Map<Open3DPCGeometry, Set<Int>>, requireTwoSided: Boolean = false) :
+        this(null, payloadLengthsByGeometry.keys, requireTwoSided) { lengthsByGeometry = payloadLengthsByGeometry }
+
     private val decoder = Open3DPCFrameDecoder()
     /** The accepted shapes reach the sampler too: each is tried at the module its own frame gives. */
     private val gates = geometries?.let { accepted ->
         Open3DPCGates(shapes = accepted.flatMap { listOf(it.rows to it.columns, it.columns to it.rows) }.distinct())
     } ?: Open3DPCGates.Strict
 
-    /** Reads a frame. Pass the viewfinder as [roi]: it bounds the work and keeps neighbouring codes out. */
-    fun read(frame: Open3DPCFrame, roi: FrameRect = frame.bounds): List<Open3DPCReading> =
-        decoder.analyze(frame, roi, gates).mapNotNull { found ->
-            val bits = found.payload ?: return@mapNotNull null
-            val geometry = Open3DPCGeometry(found.height ?: return@mapNotNull null, found.width ?: return@mapNotNull null)
-            if (payloadLengths?.contains(bits.length) == false || geometries?.contains(geometry) == false) return@mapNotNull null
-            if (requireTwoSided && !found.twoSided) return@mapNotNull null
-            Open3DPCReading(bits, geometry.rows, geometry.columns, found.corners, found.trackId, found.twoSided, found.mirrored)
+    /**
+     * Reads a frame: the accepted codes of [analyze], which does the same work. Call one of the two for a frame,
+     * not both. Pass the viewfinder as [roi]: it bounds the work and keeps neighbouring codes out.
+     */
+    fun read(frame: Open3DPCFrame, roi: FrameRect = frame.bounds): List<Open3DPCReading> = analyze(frame, roi).mapNotNull { it.reading }
+
+    /**
+     * Everything in a frame that looked like a code, with the stage it reached and why it was refused. The codes
+     * are `mapNotNull { it.reading }`; feed them to [Open3DPCStabilizer] as those of [read].
+     */
+    fun analyze(frame: Open3DPCFrame, roi: FrameRect = frame.bounds): List<Open3DPCObservation> =
+        decoder.analyze(frame, roi, gates).map { found ->
+            val code = found.payload?.let { bits ->
+                Open3DPCReading(bits, found.height!!, found.width!!, found.corners, found.trackId, found.twoSided, found.mirrored)
+            }
+            Open3DPCObservation(found.stage, found.rejection, found.detail, found.corners, found.trackId, code, code != null && accepts(code))
         }
+
+    private fun accepts(code: Open3DPCReading): Boolean {
+        val geometry = Open3DPCGeometry(code.rows, code.columns)
+        val lengths = lengthsByGeometry?.get(geometry) ?: payloadLengths
+        return lengths?.contains(code.bits.length) != false && geometries?.contains(geometry) != false && (code.twoSided || !requireTwoSided)
+    }
 }
 
 /**

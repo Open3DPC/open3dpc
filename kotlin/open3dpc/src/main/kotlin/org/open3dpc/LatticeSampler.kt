@@ -639,10 +639,13 @@ internal object LatticeSampler {
                     hintedErrors[rows to columns] = if (edgeMeasured) ratios.maxOf { abs(it - 1) } else aspect
                 }
                 val geometries = ArrayList<Pair<Int, Int>>(hintedErrors.entries.sortedBy { it.value }.map { it.key })
-                if (shapes == null) for (rowOffset in -1..1) for (columnOffset in -1..1) {
+                // When no accepted shape fits its own frame, the shapes near the measured size are tried as in a
+                // session that names none, under the same gates: naming the shapes must not lose a code.
+                val hinted = hintedErrors.isNotEmpty()
+                if (!hinted && measuredMarker != null) for (rowOffset in -1..1) for (columnOffset in -1..1) {
                     val rows = estimatedRows + rowOffset
                     val columns = estimatedColumns + columnOffset
-                    if (!frame.fits(rows, columns)) continue
+                    if (shapes?.contains(rows to columns) == false || !frame.fits(rows, columns)) continue
                     val horizontalModule = width / (columns + 1 + 2 * frame.x)
                     val verticalModule = height / (rows + 1 + 2 * frame.y)
                     if (min(horizontalModule, verticalModule) < 2.5 || scaleError(rows, columns) > moduleAgreementTolerance) continue
@@ -663,7 +666,7 @@ internal object LatticeSampler {
                         continue
                     }
                     val markerCandidates = CORNERS.filter { cornerBlockScore(it, horizontalModule, verticalModule) >= 0.88 }
-                    if (markerCandidates.size != 1 || (shapes == null && markerCandidates[0].id != measuredMarker?.id)) {
+                    if (markerCandidates.size != 1 || (!hinted && markerCandidates[0].id != measuredMarker?.id)) {
                         recordRejection("corner marker does not agree with measured frame scale", Open3DPCRejection.MarkerDisagreesWithScale, 5)
                         continue
                     }
@@ -738,7 +741,7 @@ internal object LatticeSampler {
                     candidates += SampledMatrix(
                         sampled, rows, columns, frameScore, horizontalModule, verticalModule, markerScore, quietScore, lowestConfidence,
                         StructuralDiagnostics(interiorBackground, horizontalThickness, verticalThickness, moduleAspectRatio, markerScore), structuralScore,
-                        hintedErrors[rows to columns] ?: scaleError(rows, columns), edgeMeasured || shapes != null,
+                        hintedErrors[rows to columns] ?: scaleError(rows, columns), edgeMeasured || hinted,
                         frame, doubleArrayOf(leftThickness, topThickness, width - rightThickness, height - bottomThickness), measuredMx to measuredMy,
                     )
                 }

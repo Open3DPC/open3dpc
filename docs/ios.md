@@ -6,10 +6,10 @@ Core Video). iOS 15 and macOS 12 or later.
 ## 1. Add the package
 
 In Xcode: File, Add Package Dependencies, `https://github.com/Open3DPC/open3dpc`, up to the next
-major version from 3.0.0, product `Open3DPCKit`. Or in `Package.swift`:
+major version from 3.1.0, product `Open3DPCKit`. Or in `Package.swift`:
 
 ```swift
-dependencies: [.package(url: "https://github.com/Open3DPC/open3dpc", from: "3.0.0")],
+dependencies: [.package(url: "https://github.com/Open3DPC/open3dpc", from: "3.1.0")],
 targets: [.target(name: "App", dependencies: [.product(name: "Open3DPCKit", package: "open3dpc")])]
 ```
 
@@ -59,7 +59,15 @@ What has to be right:
 
 `Options` decides what this session reads: `payloadLengths` (lengths in bits) and `geometries`
 (`.init(height:width:)`, rows by columns). Both default to any; set them to the codes you print
-([why](../README.md#the-contract-the-length-and-the-shape-you-print)).
+([why](../README.md#the-contract-the-length-and-the-shape-you-print)). When each shape has its own lengths, give
+them together; a 9-bit 4 × 6 is then refused:
+
+```swift
+Open3DPCReader(options: .init(payloadLengthsByGeometry: [
+    .init(height: 3, width: 5): [9],
+    .init(height: 4, width: 6): Set(14...18),
+]))
+```
 
 A code with the two-sided frame of [v3](../spec/v3.md) reads from the front and from behind; the reading says
 which in `isTwoSided` and `isMirrored`, and the value is the right one either way. `requireTwoSided: true` in
@@ -75,6 +83,20 @@ let region = CGRect(x: captured.minX, y: 1 - captured.maxY, width: captured.widt
 ```
 
 The frame does not have to be turned upright: the code carries its own orientation.
+
+### Why a code is refused
+
+For a debug screen, call `analyze` instead of `read`: it does the same work and also returns what was refused.
+
+```swift
+let seen = reader.analyze(pixels, regionOfInterest: region)
+for item in seen { print(item.stage.debugLabel, item.rejection.debugLabel, item.detail) }
+let code = stabilizer.observe(seen.compactMap(\.reading))
+```
+
+`stage` is how far the candidate got ([the stages](reader-pipeline.md)) and `rejection` the gate that stopped it;
+at `crc` and the other stages after sampling the stage itself is the reason. `code` is also there for a valid
+code that this session does not accept, with `isAccepted` false.
 
 ## 4. Still images
 

@@ -64,6 +64,8 @@ export interface ReaderOptions {
   payloadLengths?: Iterable<number> | null;
   /** Shapes this session accepts, as `[rows, columns]`. Default: any. */
   geometries?: ReadonlyArray<readonly [number, number]> | null;
+  /** The shapes this session accepts, each with its own payload lengths: `{ '3x5': [9], '4x6': [14, 18] }`. Takes the place of the other two. */
+  payloadLengthsByGeometry?: Readonly<Record<string, Iterable<number>>> | null;
   /** Accept only codes with the two-sided frame of v3, whose mirror image is never misread. Default: false. */
   requireTwoSided?: boolean;
 }

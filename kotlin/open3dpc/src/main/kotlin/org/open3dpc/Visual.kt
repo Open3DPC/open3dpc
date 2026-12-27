@@ -9,16 +9,24 @@ import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
-/** The gate that rejected a candidate: classify by this, never by parsing a detail string. */
-internal enum class Open3DPCRejection {
+/**
+ * The gate that rejected a candidate: classify by this, never by parsing a detail string.
+ *
+ * It names the gates of the stages `Frame`, `Sampling` and `AmbiguousCell`. At any other stage it is [None], and
+ * the stage itself is the reason. A later release may add values: keep an `else` in a `when`.
+ */
+enum class Open3DPCRejection {
     None, RectifiedFrameTooSmall, FrameContrastBelowThreshold, PolarityRingNotMaterial, InteriorLacksOppositeMaterial,
     FrameThicknessInconsistent, ModulesNotSquare, NoUniqueAttachedMarker, AmbiguousCornerMarkers, MarkerQuietBandMissing,
     ModuleQuietBandMissing, NoProtocolValidGrid, MarkerDisagreesWithScale, OuterFrameDiscontinuous, AmbiguousCellConfidence,
     AmbiguousGeometry, CoarseProposalLacksOppositeMaterial, NoCornerStep, NoSecondPassRectangle, SecondPassLacksOppositeMaterial,
 }
 
-/** How far a candidate got; `ordinal` is the priority. The stages are in docs/reader-pipeline.md. */
-internal enum class Open3DPCStage { Frame, Sampling, Geometry, AmbiguousCell, Malformed, Orientation, Crc, EmptyDataRegion, Validated }
+/**
+ * How far a candidate got, in order. The stages are explained in docs/reader-pipeline.md. A later release may add
+ * values: keep an `else` in a `when`.
+ */
+enum class Open3DPCStage { Frame, Sampling, Geometry, AmbiguousCell, Malformed, Orientation, Crc, EmptyDataRegion, Validated }
 
 /** Structural gates. A reader uses [Strict]; the rest exist for experiments. */
 internal data class Open3DPCGates(

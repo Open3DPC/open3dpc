@@ -10,7 +10,7 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 /** What one candidate reached: the deepest stage, with its rejection. */
-internal data class Open3DPCObservation(
+internal data class CandidateObservation(
     val stage: Open3DPCStage,
     val payload: String?,
     val height: Int?,
@@ -69,11 +69,11 @@ internal class Open3DPCFrameDecoder(
     private class Track(val id: Long, var left: Double, var top: Double, var right: Double, var bottom: Double, var lastFrame: Long)
     private val tracks = ArrayList<Track>()
 
-    fun analyze(frame: Open3DPCFrame, roi: FrameRect = FrameRect(0f, 0f, frame.width.toFloat(), frame.height.toFloat()), gates: Open3DPCGates = Open3DPCGates.Strict): List<Open3DPCObservation> {
+    fun analyze(frame: Open3DPCFrame, roi: FrameRect = FrameRect(0f, 0f, frame.width.toFloat(), frame.height.toFloat()), gates: Open3DPCGates = Open3DPCGates.Strict): List<CandidateObservation> {
         val sourceFrame = ++nextSourceFrame
         rectifiedCandidates = 0
         val registered = ArrayList<Registered>()
-        val raw = ArrayList<Open3DPCObservation>()
+        val raw = ArrayList<CandidateObservation>()
         for (proposal in coarse.proposals(frame, roi)) {
             val quad = proposal.map { FramePoint(it.x.toDouble(), it.y.toDouble()) }
             // A code's outer contour and its inner opening are one code: once it validated, the
@@ -92,8 +92,8 @@ internal class Open3DPCFrameDecoder(
     private class Registered(val candidate: List<FramePoint>, val corners: List<FramePoint>, val sampling: SamplingResult?)
 
     /** One physical code per overlap cluster, the deepest and best-framed reading of it. */
-    private fun cluster(observations: List<Open3DPCObservation>, sourceFrame: Long): List<Open3DPCObservation> {
-        val clusters = ArrayList<ArrayList<Open3DPCObservation>>()
+    private fun cluster(observations: List<CandidateObservation>, sourceFrame: Long): List<CandidateObservation> {
+        val clusters = ArrayList<ArrayList<CandidateObservation>>()
         for (observation in observations) {
             val home = clusters.firstOrNull { cluster -> cluster.any { overlap(bounds(observation.corners), bounds(it.corners)) >= CLUSTER_OVERLAP } }
             if (home != null) home += observation else clusters += arrayListOf(observation)
@@ -108,7 +108,7 @@ internal class Open3DPCFrameDecoder(
         }
     }
 
-    private fun assigningTrack(observation: Open3DPCObservation, sourceFrame: Long): Open3DPCObservation {
+    private fun assigningTrack(observation: CandidateObservation, sourceFrame: Long): CandidateObservation {
         val box = bounds(observation.corners)
         tracks.removeAll { sourceFrame > it.lastFrame + 12 }
         val existing = tracks.firstOrNull { overlap(box, doubleArrayOf(it.left, it.top, it.right, it.bottom)) >= 0.35 }
@@ -131,9 +131,9 @@ internal class Open3DPCFrameDecoder(
     }
 
     private fun rejected(corners: List<FramePoint>, rejection: Open3DPCRejection, detail: String, stage: Open3DPCStage = Open3DPCStage.Frame) =
-        Open3DPCObservation(stage, null, null, null, false, corners, detail, rejection, null)
+        CandidateObservation(stage, null, null, null, false, corners, detail, rejection, null)
 
-    private fun analyze(frame: Open3DPCFrame, corners: List<FramePoint>, gates: Open3DPCGates, registered: MutableList<Registered>): Open3DPCObservation? {
+    private fun analyze(frame: Open3DPCFrame, corners: List<FramePoint>, gates: Open3DPCGates, registered: MutableList<Registered>): CandidateObservation? {
         val coarsePreflight = oppositeInteriorMaterial(frame, corners)
         if (!coarsePreflight.hasOppositeMaterial) return rejected(corners, Open3DPCRejection.CoarseProposalLacksOppositeMaterial, "proposal interior is a single colour")
         if (gates.requireUniqueCornerStep && !hasSingleCornerStep(frame, corners, coarsePreflight.threshold, coarsePreflight.frameIsLight))
@@ -217,12 +217,12 @@ internal class Open3DPCFrameDecoder(
 
     private fun sameQuad(a: List<FramePoint>, b: List<FramePoint>) = a.indices.all { Perspective.distance(a[it], b[it]) <= SAME_QUAD_PIXELS }
 
-    private fun judged(sampling: SamplingResult, corners: List<FramePoint>): Open3DPCObservation {
+    private fun judged(sampling: SamplingResult, corners: List<FramePoint>): CandidateObservation {
         val sampled = sampling.matrices.firstOrNull() ?: return rejected(corners, sampling.reason, sampling.rejection,
             if (sampling.reason == Open3DPCRejection.AmbiguousCellConfidence) Open3DPCStage.AmbiguousCell else Open3DPCStage.Sampling).copy(hasPhysicalSignature = sampling.hasPhysicalSignature)
-        fun failed(stage: Open3DPCStage) = Open3DPCObservation(stage, null, sampled.rows, sampled.columns, true, corners, sampled.detail, Open3DPCRejection.None, sampled.edgeMaterialFraction)
+        fun failed(stage: Open3DPCStage) = CandidateObservation(stage, null, sampled.rows, sampled.columns, true, corners, sampled.detail, Open3DPCRejection.None, sampled.edgeMaterialFraction)
         return when (val verdict = validatePhysical(sampled.matrix, sampled.frame)) {
-            is PhysicalVerdict.Valid -> Open3DPCObservation(Open3DPCStage.Validated, verdict.payload, verdict.height, verdict.width, true,
+            is PhysicalVerdict.Valid -> CandidateObservation(Open3DPCStage.Validated, verdict.payload, verdict.height, verdict.width, true,
                 corners, sampled.detail, Open3DPCRejection.None, sampled.edgeMaterialFraction, twoSided = verdict.twoSided, mirrored = verdict.mirrored)
             PhysicalVerdict.InvalidGeometry -> failed(Open3DPCStage.Geometry)
             PhysicalVerdict.InvalidOrientation -> failed(Open3DPCStage.Orientation)

@@ -132,7 +132,7 @@ test('generated pictures read at seven angles and four turns, never wrongly', ()
 
 test('two-sided pictures read from the front and from behind, at seven angles and four turns', () => {
   const pictures = fixturesOf('manifest-v3.json');
-  assert.equal(pictures.length, 10);
+  assert.equal(pictures.length, 16);
   for (const f of pictures) {
     let { image } = f;
     let read = 0;
@@ -267,6 +267,19 @@ test('options refuse other lengths and shapes; the region bounds the search', ()
   assert.equal(count({ geometries: [[6, 4]] }), 1);
   assert.equal(count({ geometries: [[4, 6]] }), 0);
   assert.equal(count({}, { left: 0, top: 0, right: 60, bottom: frame.height }), 0);
+});
+
+test('each shape has its own lengths', () => {
+  const read = (payloadLengthsByGeometry, name, more) =>
+    new Open3DPCReader({ payloadLengthsByGeometry, ...more }).read(fixture(name).posed({ roll: 8 }).frame()).map(({ bits }) => bits);
+  const own = { '3x5': [9], '4x6': [14, 18] };
+  assert.deepEqual(read(own, 'number-9999-4x6'), ['10011100001111']);
+  assert.deepEqual(read(own, 'bits9-3x5'), ['010011011']);
+  assert.deepEqual(read({ '3x5': [14], '4x6': [9] }, 'number-9999-4x6'), []);
+  assert.deepEqual(read({ '3x5': [14], '4x6': [9] }, 'bits9-3x5'), []);
+  assert.deepEqual(read({ '3x5': [9] }, 'number-9999-4x6'), []);
+  assert.deepEqual(read(own, 'number-9999-4x6', { requireTwoSided: true }), []);
+  assert.throws(() => new Open3DPCReader({ payloadLengthsByGeometry: { '4,6': [14] } }), TypeError);
 });
 
 test('the corners are the outside of the frame, also on a plate with its own edge', () => {

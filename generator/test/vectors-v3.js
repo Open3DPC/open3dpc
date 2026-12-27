@@ -1,15 +1,19 @@
 // The conformance vectors of v3. `node test/vectors-v3.js` rewrites spec/vectors/v3.json.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { darkGrid, decode, encode, isValidTwoSidedGeometry, physicalSize } from '../open3dpc.js';
+import { bitsFromInteger, darkGrid, decode, encode, isValidTwoSidedGeometry, physicalSize } from '../open3dpc.js';
 
 export const path = fileURLToPath(new URL('../../spec/vectors/v3.json', import.meta.url));
 const v2 = JSON.parse(readFileSync(new URL('../../spec/vectors/v2.json', import.meta.url)));
 const quarter = (rows) => Array.from(rows[0], (_, c) => rows.map((row) => row[c]).reverse().join(''));
 const mirror = (rows) => rows.map((row) => [...row].reverse().join(''));
 
+/** Numbers of 14 and 18 bits on 4 × 6 and 5 × 5, two shapes a sticker is printed in; both hold 18 bits at most. */
+const numbers = [[4, 6], [5, 5]].flatMap(([h, w]) => [[1, 14], [9999, 14], [1, 18], [100000, 18]].map(([number, length]) =>
+  ({ id: `h${h}w${w}-number-${number}-bits${length}`, h, w, payload: bitsFromInteger(number, length) })));
+
 export function document() {
-  const codes = v2.vectors.filter(({ h, w }) => isValidTwoSidedGeometry(h, w));
+  const codes = [...v2.vectors.filter(({ h, w }) => isValidTwoSidedGeometry(h, w)), ...numbers];
   const vectors = codes.map(({ id, h, w, payload }) => {
     const code = encode(payload, h, w, { twoSided: true });
     const { width, height } = physicalSize(h, w, undefined, code);

@@ -17,6 +17,7 @@ pixels.forEach((v, i) => rgba.set([v, v, v, 255], i * 4));
 const frame = Frame.fromImageData({ data: rgba, width, height });
 
 const reader = new Open3DPCReader({ payloadLengths: [14], geometries: [[4, 6]] });
+new Open3DPCReader({ payloadLengthsByGeometry: { '3x5': [9], '4x6': new Set([14, 18]) } });
 const stabilizer = new Open3DPCStabilizer();
 const readings: Reading[] = reader.read(frame, frame.bounds);
 const confirmed: Reading | null = stabilizer.observe(readings, 0);

@@ -8,7 +8,7 @@ struct Open3DPCVisualResult {
     let candidateTrackID: UInt64
     /// Vision-normalised outer-frame corners, ordered TL, TR, BR, BL.
     let canonicalCorners: [CGPoint]
-    let stage: Open3DPCVisualStage
+    let stage: Open3DPCStage
     let geometry: Open3DPC.Geometry?
     let validated: Open3DPC.Validated?
     let metrics: Open3DPCVisualMetrics
@@ -21,7 +21,7 @@ struct Open3DPCVisualResult {
         sourceFrameID: UInt64,
         candidateTrackID: UInt64,
         canonicalCorners: [CGPoint],
-        stage: Open3DPCVisualStage,
+        stage: Open3DPCStage,
         geometry: Open3DPC.Geometry?,
         validated: Open3DPC.Validated?,
         metrics: Open3DPCVisualMetrics,
@@ -40,12 +40,11 @@ struct Open3DPCVisualResult {
     }
 }
 
-/// The specific structural gate that rejected a candidate.
+/// The gate that rejected a candidate. Classify by this value, never by matching the detail string.
 ///
-/// Diagnostics classify by this value, never by matching the human-readable detail string. Prose
-/// matching previously left four categories that only a since-deleted sampler could produce, so
-/// every rejection the live decoder actually emits fell through to a generic stage label.
-enum Open3DPCRejection: String, Equatable, Sendable, CaseIterable {
+/// It names the gates of the stages `frame`, `sampling` and `ambiguousCell`. At any other stage it is
+/// `none`, and the stage itself is the reason. A later release may add cases: keep a `default` in a `switch`.
+public enum Open3DPCRejection: String, Equatable, Sendable, CaseIterable {
     case none
     case rectifiedFrameTooSmall
     case frameContrastBelowThreshold
@@ -67,8 +66,8 @@ enum Open3DPCRejection: String, Equatable, Sendable, CaseIterable {
     case noSecondPassRectangle
     case secondPassLacksOppositeMaterial
 
-    /// Short, stable label for the debug ranking. Measured values stay in the detail string.
-    var debugLabel: String {
+    /// A short label for a debug screen. Measured values are in the observation's `detail`.
+    public var debugLabel: String {
         switch self {
         case .none: "no rejection"
         case .rectifiedFrameTooSmall: "rectified frame too small"
@@ -94,7 +93,9 @@ enum Open3DPCRejection: String, Equatable, Sendable, CaseIterable {
     }
 }
 
-enum Open3DPCVisualStage: Equatable {
+/// How far a candidate got. The stages are explained in docs/reader-pipeline.md. A later release may add
+/// cases: keep a `default` in a `switch`.
+public enum Open3DPCStage: String, Equatable, Sendable, CaseIterable {
     case frame
     case sampling
     case geometry
@@ -105,7 +106,8 @@ enum Open3DPCVisualStage: Equatable {
     case emptyDataRegion
     case validated
 
-    var debugLabel: String {
+    /// A short label for a debug screen.
+    public var debugLabel: String {
         switch self {
         case .frame: "frame captured"
         case .sampling: "frame/marker rejected"
@@ -269,14 +271,14 @@ struct Open3DPCVisualFixture: Equatable {
     let width: Int
     let height: Int
     let rgba: Data
-    let expectedStage: Open3DPCVisualStage
+    let expectedStage: Open3DPCStage
     let expectedGeometry: Open3DPC.Geometry?
     let expectedPayload: [Bool]?
 }
 
 struct Open3DPCVisualFixtureOutcome: Equatable {
     let id: String
-    let stage: Open3DPCVisualStage
+    let stage: Open3DPCStage
     let geometry: Open3DPC.Geometry?
     /// The recovered payload — never the data region, whose terminator and padding stay physical.
     let payload: [Bool]?

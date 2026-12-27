@@ -18,7 +18,7 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import org.open3dpc.FrameRect
-import org.open3dpc.Open3DPCFrame
+import org.open3dpc.Open3DPCFrameBuffer
 import org.open3dpc.Open3DPCReader
 import org.open3dpc.Open3DPCReading
 import org.open3dpc.Open3DPCStabilizer
@@ -42,6 +42,7 @@ class Open3DPCCamera(
     // Used on the analysis thread only.
     private val reader = Open3DPCReader(payloadLengths = setOf(14))
     private val stabilizer = Open3DPCStabilizer()
+    private val buffer = Open3DPCFrameBuffer()
     private var delivered: String? = null
 
     /** Written on the main thread, where the preview transform may be read. */
@@ -76,7 +77,7 @@ class Open3DPCCamera(
         val bounds = RectF(0f, 0f, image.width.toFloat(), image.height.toFloat())
         val frame = image.use {
             val (y, u, v) = it.planes
-            Open3DPCFrame.fromYuv420(it.width, it.height, y.buffer, y.rowStride, u.buffer, v.buffer, u.rowStride, u.pixelStride)
+            buffer.fill(it.width, it.height, y.buffer, y.rowStride, u.buffer, v.buffer, u.rowStride, u.pixelStride)
         }
         main.execute { roi = viewfinderInBuffer(sensorToBuffer, bounds) }
         val region = roi ?: return

@@ -2,6 +2,17 @@
 
 One version number for the npm packages `open3dpc` and `open3dpc-cli`, the Kotlin library `org.open3dpc:open3dpc` and the Swift package. Each tag `vX.Y.Z` is a release on GitHub and stages the packages; the maintainer approves them on npmjs.com and central.sonatype.com.
 
+## 3.1.0 — 2026-12-27
+
+What an app needs to put the library in place of a reader of its own. The interfaces only gained things: an app on 3.0.0 updates without edits.
+
+- **Why a code is refused.** `analyze` in Swift and Kotlin returns everything that looked like a code, with its `stage`, the `rejection` that stopped it, a `detail` in words, its corners and track, and the code when it is valid but not accepted. `read` returns the accepted codes of the same work. JavaScript had `analyze` before.
+- **Lengths per shape.** `payloadLengthsByGeometry` in all three readers: the shapes a session accepts, each with its own payload lengths.
+- **Android frames without allocation.** `Open3DPCFrameBuffer.fill` copies the camera's planes into the same arrays every time. `fromYuv420` works as before and gives a frame to keep.
+- **Naming the shapes no longer loses a code.** When no accepted shape fits its own frame, the reader tries the accepted shapes near the measured size as a session that names none does, under the same gates.
+- V3 vectors and pictures for 4 × 6 and 5 × 5, with 14 and 18 bits, from the front and from behind.
+- 3.0.0 is a tag and a Swift release only: its npm and Maven packages were not published, and 3.1.0 takes their place.
+
 ## 3.0.0 — 2026-12-27
 
 Open3DPC v3. From here on the first number of a release is the version of the format it reads and makes, so this one follows 0.1.4 directly. The interfaces only gained things: an app on 0.1.4 updates without edits.

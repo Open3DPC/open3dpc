@@ -14,9 +14,14 @@ export const cases = [
   { name: 'bits38-10x5', payload: '10110011100011110000101100111000111100', h: 10, w: 5 },
   { name: 'bits88-10x10', payload: '1011001110001111'.repeat(5) + '10110011', h: 10, w: 10 },
 ];
+const number100000 = (100000).toString(2).padStart(18, '0');
 /** Two-sided codes of v3, each from the front and from behind. */
-export const twoSidedCases = ['number-9999-4x6', 'number-9999-6x4', 'bits9-3x5', 'bits9-2x7', 'bits38-10x5'].flatMap((name) => [false, true].map((mirrored) =>
-  ({ ...cases.find((item) => item.name === name), name: `two-sided-${name}${mirrored ? '-behind' : ''}`, twoSided: true, mirrored })));
+export const twoSidedCases = [
+  ...['number-9999-4x6', 'number-9999-6x4', 'bits9-3x5', 'bits9-2x7', 'bits38-10x5'].map((name) => cases.find((item) => item.name === name)),
+  { name: 'number-100000-4x6', payload: number100000, h: 4, w: 6 },
+  { name: 'number-9999-5x5', payload: numbers[3], h: 5, w: 5 },
+  { name: 'number-100000-5x5', payload: number100000, h: 5, w: 5 },
+].flatMap((item) => [false, true].map((mirrored) => ({ ...item, name: `two-sided-${item.name}${mirrored ? '-behind' : ''}`, twoSided: true, mirrored })));
 
 /** A printed code as a camera would frame it: the code on a wide light field, never edge to edge. */
 export function picture({ payload, h, w, twoSided = false, mirrored = false }) {

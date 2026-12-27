@@ -995,10 +995,13 @@ function sampleCore(image, shapes = null) {
       diagnose(true, measuredMarkers.length === 1 ? blockScore(measuredMarkers[0], mx, my) : null);
 
       const geometries = shapes ? hintedGeometries(shapes, frame, width, height, openWidth, openHeight, mx, my, edgeMeasured) : [];
-      if (!shapes) for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+      // When no accepted shape fits its own frame, the shapes near the measured size are tried as in a
+      // session that names none, under the same gates: naming the shapes must not lose a code.
+      const hinted = geometries.length > 0;
+      if (!hinted && measuredMarkers.length === 1) for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
         const rows = round(openHeight / my) - 1 + dr;
         const columns = round(openWidth / mx) - 1 + dc;
-        if (!fits(frame, rows, columns)) continue;
+        if ((shapes && !shapes.some(([h, w]) => h === rows && w === columns)) || !fits(frame, rows, columns)) continue;
         const hm = width / (columns + 1 + 2 * frame.x);
         const vm = height / (rows + 1 + 2 * frame.y);
         const scaleError = max(abs(openWidth / (columns + 1) / mx - 1), abs(openHeight / (rows + 1) / my - 1));
@@ -1009,7 +1012,7 @@ function sampleCore(image, shapes = null) {
 
       for (const [rows, columns, hm, vm, scaleError] of geometries) {
         const found = markers(hm, vm);
-        if (found.length !== 1 || (!shapes && found[0].id !== measuredMarkers[0].id)) { reject('corner marker does not agree with measured frame scale', 5); continue; }
+        if (found.length !== 1 || (!hinted && found[0].id !== measuredMarkers[0].id)) { reject('corner marker does not agree with measured frame scale', 5); continue; }
         const marker = found[0];
         const markerScore = blockScore(marker, hm, vm);
         const markerRow = marker.y > 0 ? 0 : rows - 1;
@@ -1063,7 +1066,7 @@ function sampleCore(image, shapes = null) {
           matrix, thick: frame.thick, rows, columns, opening: { left, top, right: width - right, bottom: height - bottom }, module: { x: mx, y: my }, frameScore, markerScore, confidence,
           score: 0.45 * frameScore + 0.25 * markerScore + 0.20 * quietScore + 0.10 * confidence,
           scaleError,
-          edgeMeasured: edgeMeasured || shapes !== null,
+          edgeMeasured: edgeMeasured || hinted,
         });
       }
     }
@@ -1234,10 +1237,20 @@ function hasCornerStep(frame, corners, { threshold, light }) {
  *
  * `payloadLengths`: payload lengths your application understands. Set it: fewer accepted lengths means
  * fewer false reads. `geometries`: shapes it prints, as `[rows, columns]`. Both default to any.
- * `requireTwoSided`: only codes with the two-sided frame of v3, whose mirror image is never misread.
+ * `payloadLengthsByGeometry`: the shapes, each with its own lengths, as `{ '3x5': [9], '4x6': [14, 18] }`;
+ * it takes the place of the other two. `requireTwoSided`: only codes with the two-sided frame of v3, whose
+ * mirror image is never misread.
  */
 export class Open3DPCReader {
-  constructor({ payloadLengths = null, geometries = null, requireTwoSided = false } = {}) {
+  constructor({ payloadLengths = null, geometries = null, payloadLengthsByGeometry = null, requireTwoSided = false } = {}) {
+    if (payloadLengthsByGeometry) {
+      payloadLengths = null;
+      geometries = Object.keys(payloadLengthsByGeometry).map((shape) => {
+        if (!/^\d+x\d+$/.test(shape)) throw new TypeError(`A shape is written as rows x columns, 4x6: ${shape}`);
+        return shape.split('x').map(Number);
+      });
+      this.lengthsByShape = new Map(geometries.map(([h, w], i) => [`${h}x${w}`, new Set(Object.values(payloadLengthsByGeometry)[i])]));
+    }
     this.requireTwoSided = requireTwoSided;
     this.payloadLengths = payloadLengths && new Set(payloadLengths);
     this.geometries = geometries && new Set(geometries.map(([rows, columns]) => `${rows}x${columns}`));
@@ -1257,7 +1270,8 @@ export class Open3DPCReader {
    */
   read(frame, roi = frame.bounds) {
     return this.analyze(frame, roi).filter(({ stage, bits, rows, columns, twoSided }) => stage === 'validated' && (twoSided || !this.requireTwoSided) &&
-      (!this.payloadLengths || this.payloadLengths.has(bits.length)) && (!this.geometries || this.geometries.has(`${rows}x${columns}`)))
+      (!this.payloadLengths || this.payloadLengths.has(bits.length)) && (!this.geometries || this.geometries.has(`${rows}x${columns}`)) &&
+      (!this.lengthsByShape || this.lengthsByShape.get(`${rows}x${columns}`).has(bits.length)))
       .map(({ bits, rows, columns, twoSided, mirrored, outline, trackId }) =>
         ({ bits, value: bits ? BigInt(`0b${bits}`) : null, rows, columns, twoSided, mirrored, corners: outline, trackId }));
   }

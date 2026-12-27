@@ -8,7 +8,7 @@ final class ReaderTests: XCTestCase {
     private func fixtures(_ manifest: String = "manifest.json") throws -> [(Fixture, Grey)] {
         let folder = Repository.root.appendingPathComponent("spec/fixtures")
         let list = try JSONDecoder().decode([Fixture].self, from: Data(contentsOf: folder.appendingPathComponent(manifest)))
-        XCTAssertEqual(list.count, 10)
+        XCTAssertEqual(list.count, manifest == "manifest.json" ? 10 : 16)
         return try list.map { ($0, try Grey(pgm: folder.appendingPathComponent($0.file))) }
     }
 

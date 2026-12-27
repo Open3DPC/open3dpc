@@ -35,11 +35,12 @@ camera.start()
 ```kotlin
 val reader = Open3DPCReader(payloadLengths = setOf(14), geometries = setOf(Open3DPCGeometry(4, 6)))
 val stabilizer = Open3DPCStabilizer()
+val buffer = Open3DPCFrameBuffer()   // the memory of the frames, used again for each
 
 fun analyze(image: ImageProxy) {
     val frame = image.use {
         val (y, u, v) = it.planes
-        Open3DPCFrame.fromYuv420(it.width, it.height, y.buffer, y.rowStride, u.buffer, v.buffer, u.rowStride, u.pixelStride)
+        buffer.fill(it.width, it.height, y.buffer, y.rowStride, u.buffer, v.buffer, u.rowStride, u.pixelStride)
     }
     val code = stabilizer.observe(reader.read(frame, roi), SystemClock.elapsedRealtime())
     if (code != null) { /* confirmed: seen in two frames, alone in the viewfinder */ }
@@ -54,12 +55,20 @@ What has to be right:
 | `STRATEGY_KEEP_ONLY_LATEST` and one analysis thread | A read can take longer than a frame interval; the reader keeps its buffers |
 | Preview and analysis at one aspect ratio | One transform then maps the viewfinder to the buffer |
 | `roi` = the viewfinder, in buffer pixels | Less work, and no reading of a neighbouring code |
-| A copy before `image.close()` | `fromYuv420` copies, so the image can be closed at once and ML Kit can run beside it |
+| A copy before `image.close()` | `Open3DPCFrameBuffer.fill` copies into the same arrays every time, so the image can be closed at once and no memory is allocated per frame. The frame is valid until the next `fill`; `Open3DPCFrame.fromYuv420` gives one you can keep |
 | `LowLightTorchPolicy` | In the dark there is no contrast |
 
 `payloadLengths` and `geometries` decide what this session reads: the lengths in bits and the shapes,
 `Open3DPCGeometry(rows, columns)`. Both default to any; set them to the codes you print
-([why](../README.md#the-contract-the-length-and-the-shape-you-print)).
+([why](../README.md#the-contract-the-length-and-the-shape-you-print)). When each shape has its own lengths, give
+them together; a 9-bit 4 × 6 is then refused:
+
+```kotlin
+Open3DPCReader(payloadLengthsByGeometry = mapOf(
+    Open3DPCGeometry(3, 5) to setOf(9),
+    Open3DPCGeometry(4, 6) to (14..18).toSet(),
+))
+```
 
 A code with the two-sided frame of [v3](../spec/v3.md) reads from the front and from behind; the reading says
 which in `twoSided` and `mirrored`, and the value is the right one either way. `requireTwoSided = true` accepts
@@ -74,6 +83,20 @@ orientation.
 For the torch, read `LENS_APERTURE`, `SENSOR_EXPOSURE_TIME` (nanoseconds) and `SENSOR_SENSITIVITY` from
 `TotalCaptureResult` with `Camera2Interop`, turn them into a brightness with
 `LowLightTorchPolicy.brightness`, and call `cameraControl.enableTorch(true)` when `shouldLight` says so.
+
+### Why a code is refused
+
+For a debug screen, call `analyze` instead of `read`: it does the same work and also returns what was refused.
+
+```kotlin
+val seen = reader.analyze(frame, roi)
+for (it in seen) Log.d("Open3DPC", "${it.stage} ${it.rejection} ${it.detail}")   // Sampling FrameThicknessInconsistent …
+val code = stabilizer.observe(seen.mapNotNull { it.reading }, SystemClock.elapsedRealtime())
+```
+
+`stage` is how far the candidate got ([the stages](reader-pipeline.md)) and `rejection` the gate that stopped it;
+at `Crc` and the other stages after sampling the stage itself is the reason. `code` is also there for a valid
+code that this session does not accept, with `isAccepted` false.
 
 ## 4. Photos and servers
 

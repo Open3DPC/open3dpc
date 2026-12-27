@@ -21,7 +21,8 @@ readings[0]?.value;                                     // 9999n, a BigInt
 Set `payloadLengths` and `geometries` for each session: the payload lengths it understands and the shapes it
 accepts, as `[rows, columns]`, for example `{ payloadLengths: [14], geometries: [[4, 6]] }`. Anything else is
 ignored. Fewer accepted codes means fewer false reads
-([why](../README.md#the-contract-the-length-and-the-shape-you-print)).
+([why](../README.md#the-contract-the-length-and-the-shape-you-print)). When each shape has its own lengths, give
+them together: `{ payloadLengthsByGeometry: { '3x5': [9], '4x6': [14, 18] } }`.
 
 A code with the two-sided frame of [v3](../spec/v3.md) reads from the front and from behind; the reading says
 which in `twoSided` and `mirrored`, and the value is the right one either way. `requireTwoSided: true` accepts

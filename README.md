@@ -242,7 +242,14 @@ Open3DPCReader(options: .init(payloadLengths: [14], geometries: [.init(height: 4
 Open3DPCReader(payloadLengths = setOf(14), geometries = setOf(Open3DPCGeometry(4, 6)))     // Kotlin
 ```
 
-Both are optional and default to any, which suits a tool that reads codes it did not make, like the
+When each shape has its own lengths, give them together, and a code with the length of another shape is refused:
+`payloadLengthsByGeometry`, in all three readers.
+
+```js
+new Open3DPCReader({ payloadLengthsByGeometry: { '3x5': [9], '4x6': [14, 18] } })
+```
+
+The lengths and the shapes are optional and default to any, which suits a tool that reads codes it did not make, like the
 [scan page](https://open3dpc.org/scan). In your own app set both: the fewer codes a session accepts, the
 fewer wrong reads reach it. The command line takes the same pair as `--bits 14 --shape 4x6`.
 

@@ -89,7 +89,7 @@ final class Open3DPCFrameDecoder {
 
     }
 
-    typealias Stage = Open3DPCVisualStage
+    typealias Stage = Open3DPCStage
 
     struct Observation {
         let stage: Stage
@@ -1868,9 +1868,12 @@ final class Open3DPCFrameDecoder {
 
                 let estimatedRows = Int((openHeight / measuredMy).rounded()) - 1
                 let estimatedColumns = Int((openWidth / measuredMx).rounded()) - 1
-                let geometries = shapes != nil
+                // When no accepted shape fits its own frame, the shapes near the measured size are tried as in a
+                // session that names none, under the same gates: naming the shapes must not lose a code.
+                let hinted = !hintedErrors.isEmpty
+                let geometries = hinted
                     ? hintedErrors.sorted { $0.value < $1.value }.map(\.key)
-                    : (-1...1).flatMap { rowOffset in
+                    : measuredMarker == nil ? [] : (-1...1).flatMap { rowOffset in
                     (-1...1).compactMap { columnOffset -> Open3DPC.Geometry? in
                         let geometry = Open3DPC.Geometry(
                             height: estimatedRows + rowOffset,
@@ -1882,7 +1885,7 @@ final class Open3DPCFrameDecoder {
                         // is the transpose of its normalized geometry. Filtering on `isValid` here
                         // discarded every hypothesis for a portrait code before rotation normalization
                         // could run.
-                        guard kind.fits(geometry),
+                        guard shapes?.contains(geometry) ?? true, kind.fits(geometry),
                               min(horizontalModule, verticalModule) >= 2.5,
                               scaleError(geometry) <= moduleAgreementTolerance else {
                             return nil
@@ -1919,7 +1922,7 @@ final class Open3DPCFrameDecoder {
                     }
                     guard markerCandidates.count == 1,
                           let marker = markerCandidates.first,
-                          shapes != nil || marker.id == measuredMarker?.id else {
+                          hinted || marker.id == measuredMarker?.id else {
                         recordRejection("corner marker does not agree with measured frame scale", .markerDisagreesWithScale, priority: 5)
                         continue
                     }
@@ -2032,7 +2035,7 @@ final class Open3DPCFrameDecoder {
                         quietBandScore: quietScore,
                         lowestCellConfidence: lowestConfidence,
                         scaleError: hintedErrors[geometry] ?? scaleError(geometry),
-                        edgeMeasured: edgeMeasured || shapes != nil,
+                        edgeMeasured: edgeMeasured || hinted,
                         diagnostics: StructuralDiagnostics(
                             interiorBackgroundScore: interiorBackground,
                             horizontalFrameThickness: horizontalThickness,
