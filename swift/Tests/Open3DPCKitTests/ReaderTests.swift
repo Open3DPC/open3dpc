@@ -3,11 +3,11 @@ import XCTest
 
 /// The whole path on images: rectangle proposals, registration, sampling, validation.
 final class ReaderTests: XCTestCase {
-    private struct Fixture: Decodable { let file: String; let payload: String; let h: Int; let w: Int }
+    private struct Fixture: Decodable { let file: String; let payload: String; let h: Int; let w: Int; let mirrored: Bool? }
 
-    private func fixtures() throws -> [(Fixture, Grey)] {
+    private func fixtures(_ manifest: String = "manifest.json") throws -> [(Fixture, Grey)] {
         let folder = Repository.root.appendingPathComponent("spec/fixtures")
-        let list = try JSONDecoder().decode([Fixture].self, from: Data(contentsOf: folder.appendingPathComponent("manifest.json")))
+        let list = try JSONDecoder().decode([Fixture].self, from: Data(contentsOf: folder.appendingPathComponent(manifest)))
         XCTAssertEqual(list.count, 10)
         return try list.map { ($0, try Grey(pgm: folder.appendingPathComponent($0.file))) }
     }
@@ -45,6 +45,50 @@ final class ReaderTests: XCTestCase {
                 XCTAssertTrue(found.contains([fixture.payload]), "\(fixture.file) \(turn * 90)°: \(found)")
             }
         }
+    }
+
+    private func assertTwoSided(_ found: [Open3DPCReading], _ fixture: Fixture, _ label: String) {
+        XCTAssertTrue(found.allSatisfy {
+            $0.bits == fixture.payload && $0.geometry == .init(height: fixture.h, width: fixture.w) && $0.isTwoSided && $0.isMirrored == fixture.mirrored
+        }, "\(fixture.file) \(label): \(found)")
+    }
+
+    /// Two-sided codes from the front and from behind; a wrong payload or side is never allowed.
+    func testTwoSidedCodesReadFromBothSides() throws {
+        for (fixture, picture) in try fixtures("manifest-v3.json") {
+            var image = picture, read = 0
+            for turn in 0..<4 {
+                for angle in angles {
+                    let found = Open3DPCReader(options: .init(requireTwoSided: true)).read(angle == 0 ? image.image : image.turned(degrees: angle).image)
+                    assertTwoSided(found, fixture, "turn \(turn), \(angle)°")
+                    read += found.count
+                }
+                image = image.rotated()
+            }
+            print("read \(fixture.file): \(read) of 28")
+            XCTAssertGreaterThanOrEqual(read, 22, fixture.file)
+        }
+    }
+
+    func testTwoSidedCodesReadUnderGlare() throws {
+        var read = 0, total = 0
+        for (fixture, picture) in try fixtures("manifest-v3.json") {
+            for (radius, lift) in [(2, 40), (4, 40), (4, 80)] {
+                let found = Open3DPCReader().read(picture.turned(degrees: 15).glared(radius: radius, lift: lift).image)
+                assertTwoSided(found, fixture, "glare \(radius)/\(lift)")
+                read += found.count
+                total += 1
+            }
+        }
+        print("two-sided under glare: \(read) of \(total)")
+        XCTAssertGreaterThanOrEqual(Double(read), Double(total) * 0.8)
+    }
+
+    func testAnOrdinaryCodeIsNotTwoSided() throws {
+        let (_, picture) = try XCTUnwrap(try fixtures().first { $0.0.file == "number-4242-4x6.pgm" })
+        let image = picture.turned(degrees: 8).image
+        XCTAssertEqual(Open3DPCReader().read(image).map { [$0.isTwoSided, $0.isMirrored] }, [[false, false]])
+        XCTAssertEqual(Open3DPCReader(options: .init(requireTwoSided: true)).read(image).count, 0)
     }
 
     func testLightOnDark() throws {

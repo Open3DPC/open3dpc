@@ -1,6 +1,7 @@
 package org.open3dpc
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -33,6 +34,29 @@ class FormatTest {
             var rows = v.rows
             repeat(4) { assertEquals(v.id, v.payload, Open3DPC.validate(rows)); rows = Open3DPC.rotate(rows) }
         }
+    }
+
+    private fun seen(name: String?) = when (name) { "sides" -> FrameKind.ThickSides; "ends" -> FrameKind.ThickEnds; else -> FrameKind.Thin }
+
+    /** Every matrix of vectors/v3.json, from the front and from behind in four turns, and those a reader must refuse. */
+    @Test fun everyTwoSidedObservationReads() {
+        val v3 = Json.parseToJsonElement(File(specification, "vectors/v3.json").readText()).jsonObject
+        fun rows(item: kotlinx.serialization.json.JsonObject) = item.getValue("rows").jsonArray.map { it.jsonPrimitive.content }
+        fun kind(item: kotlinx.serialization.json.JsonObject) = seen(item.getValue("thick").jsonPrimitive.contentOrNull)
+        val observations = v3.getValue("observations").jsonArray.map { it.jsonObject }
+        assertTrue(observations.size > 160)
+        for (item in observations) {
+            fun text(key: String) = item.getValue(key).jsonPrimitive.content
+            val verdict = validatePhysical(rows(item), kind(item)) as PhysicalVerdict.Valid
+            assertEquals(text("id"), listOf(text("payload"), text("h"), text("w"), text("twoSided"), text("mirrored")),
+                listOf(verdict.payload, "${verdict.height}", "${verdict.width}", "${verdict.twoSided}", "${verdict.mirrored}"))
+        }
+        for (item in v3.getValue("rejected").jsonArray.map { it.jsonObject }) assertEquals(item.getValue("id").jsonPrimitive.content, when (item.getValue("reason").jsonPrimitive.content) {
+            "invalid_geometry" -> PhysicalVerdict.InvalidGeometry
+            "invalid_orientation" -> PhysicalVerdict.InvalidOrientation
+            "crc_mismatch" -> PhysicalVerdict.CrcMismatch
+            else -> PhysicalVerdict.EmptyDataRegion
+        }, validatePhysical(rows(item), kind(item)))
     }
 
     @Test fun bothValidatorsAgree() {

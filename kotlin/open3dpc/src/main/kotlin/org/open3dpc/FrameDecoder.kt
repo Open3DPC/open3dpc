@@ -2,6 +2,7 @@
 
 package org.open3dpc
 
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -20,6 +21,8 @@ internal data class Open3DPCObservation(
     val rejection: Open3DPCRejection,
     val outerFrameScore: Double?,
     val trackId: Long = 0,
+    val twoSided: Boolean = false,
+    val mirrored: Boolean = false,
 )
 
 /** Builds the raster the sampler reads: full-range BT.601 from the Y plane and the interleaved chroma. */
@@ -156,7 +159,60 @@ internal class Open3DPCFrameDecoder(
         if (!oppositeInteriorMaterial(frame, candidate).hasOppositeMaterial) return Registered(candidate, corners, null)
         val image = rectify(frame, corners) ?: return Registered(candidate, corners, null)
         rectifiedCandidates++
-        return Registered(candidate, corners, LatticeSampler.sampledMatricesOnEitherAxis(image, gates))
+        val sampling = LatticeSampler.sampledMatricesOnEitherAxis(image, gates)
+        val sampled = sampling.matrices.firstOrNull()
+        val (thick, whole) = (if (sampled?.frame == FrameKind.Thin) cutShort(frame, corners, image, sampling, sampled) else null) ?: return Registered(candidate, corners, sampling)
+        return Registered(candidate, whole, SamplingResult(listOf(sampled!!.framed(thick)), "", Open3DPCRejection.None, sampling.diagnostics, true))
+    }
+
+    /**
+     * The thick pair of a two-sided frame that was cut short. A quadrilateral found on the opening of a code takes
+     * in a part of the frame that is as wide on all sides: the cells are where they should be, and the frame looks
+     * thin. So look at the picture itself, outwards from the opening. At 0.7M a thin side has ended and a thick one
+     * has not; at 1.25M both have. The frame with its corners, or null when it is thin.
+     */
+    private fun cutShort(frame: Open3DPCFrame, corners: List<FramePoint>, image: Raster, sampling: SamplingResult, sampled: SampledMatrix): Pair<FrameKind, List<FramePoint>>? {
+        val width = image.width - 1.0
+        val height = image.height - 1.0
+        val map = Homography.mapping(listOf(FramePoint(0.0, 0.0), FramePoint(width, 0.0), FramePoint(width, height), FramePoint(0.0, height)), corners) ?: return null
+        fun point(x: Double, y: Double) = FramePoint(map.applyX(x + sampling.cropX, y + sampling.cropY), map.applyY(x + sampling.cropX, y + sampling.cropY))
+        val (left, top, right, bottom) = sampled.opening
+        val (moduleX, moduleY) = sampled.measuredModule
+        fun colour(x: Double, y: Double): DoubleArray? {
+            val at = point(x, y)
+            val column = swiftRound(at.x).toInt()
+            val row = swiftRound(at.y).toInt()
+            if (column < 0 || row < 0 || column >= frame.width || row >= frame.height) return null
+            val luma = (frame.luma[row * frame.rowStride + column].toInt() and 255).toDouble()
+            val chroma = frame.chroma ?: return doubleArrayOf(luma)
+            val pair = row / 2 * frame.width + column / 2 * 2
+            return doubleArrayOf(luma, (chroma[pair].toInt() and 255) * 1.5, (chroma[pair + 1].toInt() and 255) * 1.5)
+        }
+        fun apart(a: DoubleArray, b: DoubleArray) = sqrt(a.indices.sumOf { (a[it] - b[it]) * (a[it] - b[it]) })
+        // The share of the points along one side where the frame is M thick, not M/2 and not more.
+        fun thickShare(at: Double, from: Double, to: Double, step: Double, upright: Boolean): Double {
+            var hits = 0
+            var seen = 0
+            for (index in 1..9) {
+                val along = from + (to - from) * index / 10
+                fun probe(distance: Double) = if (upright) colour(at + distance * step, along) else colour(along, at + distance * step)
+                val gap = probe(-0.25) ?: continue
+                val side = probe(0.25) ?: continue
+                val beyond = probe(0.7) ?: continue
+                val outside = probe(1.25) ?: continue
+                seen++
+                if (apart(beyond, side) < apart(beyond, gap) && apart(outside, gap) < apart(outside, side)) hits++
+            }
+            return if (seen >= 5) hits.toDouble() / seen else 0.0
+        }
+        fun pair(one: Double, other: Double) = if (min(one, other) >= 0.2) (one + other) / 2 else 0.0
+        val sides = pair(thickShare(left, top, bottom, -moduleX, true), thickShare(right, top, bottom, moduleX, true))
+        val ends = pair(thickShare(top, left, right, -moduleY, false), thickShare(bottom, left, right, moduleY, false))
+        if (abs(sides - ends) < 0.5) return null
+        val kind = if (sides > ends) FrameKind.ThickSides else FrameKind.ThickEnds
+        val x = kind.x * moduleX
+        val y = kind.y * moduleY
+        return kind to listOf(point(left - x, top - y), point(right + x, top - y), point(right + x, bottom + y), point(left - x, bottom + y))
     }
 
     private fun sameQuad(a: List<FramePoint>, b: List<FramePoint>) = a.indices.all { Perspective.distance(a[it], b[it]) <= SAME_QUAD_PIXELS }
@@ -165,9 +221,9 @@ internal class Open3DPCFrameDecoder(
         val sampled = sampling.matrices.firstOrNull() ?: return rejected(corners, sampling.reason, sampling.rejection,
             if (sampling.reason == Open3DPCRejection.AmbiguousCellConfidence) Open3DPCStage.AmbiguousCell else Open3DPCStage.Sampling).copy(hasPhysicalSignature = sampling.hasPhysicalSignature)
         fun failed(stage: Open3DPCStage) = Open3DPCObservation(stage, null, sampled.rows, sampled.columns, true, corners, sampled.detail, Open3DPCRejection.None, sampled.edgeMaterialFraction)
-        return when (val verdict = validatePhysical(sampled.matrix)) {
+        return when (val verdict = validatePhysical(sampled.matrix, sampled.frame)) {
             is PhysicalVerdict.Valid -> Open3DPCObservation(Open3DPCStage.Validated, verdict.payload, verdict.height, verdict.width, true,
-                corners, sampled.detail, Open3DPCRejection.None, sampled.edgeMaterialFraction)
+                corners, sampled.detail, Open3DPCRejection.None, sampled.edgeMaterialFraction, twoSided = verdict.twoSided, mirrored = verdict.mirrored)
             PhysicalVerdict.InvalidGeometry -> failed(Open3DPCStage.Geometry)
             PhysicalVerdict.InvalidOrientation -> failed(Open3DPCStage.Orientation)
             PhysicalVerdict.Malformed -> failed(Open3DPCStage.Malformed)
@@ -231,6 +287,13 @@ internal class Open3DPCFrameDecoder(
         if (shortest <= 0) return false
         val uScale = shortest / horizontalSide
         val vScale = shortest / verticalSide
+        return CornerPath.ALL.any { path -> hasSingleCornerStep(corners, uScale, vScale, path) { point ->
+            val brightness = luma(frame, point.x, point.y)
+            if (frameIsLight) brightness > threshold else brightness < threshold
+        } }
+    }
+
+    private inline fun hasSingleCornerStep(corners: List<FramePoint>, uScale: Double, vScale: Double, path: CornerPath, isMaterial: (FramePoint) -> Boolean): Boolean {
         val steps = 36
         val limit = 0.45
         val runs = DoubleArray(4)
@@ -239,11 +302,9 @@ internal class Open3DPCFrameDecoder(
             var backgroundRun = 0
             for (index in 1..steps) {
                 val distance = limit * index / steps
-                val u = if (origin.first == 0.0) distance * uScale else 1 - distance * uScale
-                val v = if (origin.second == 0.0) distance * vScale else 1 - distance * vScale
-                val point = bilinearPoint(corners, u, v)
-                val brightness = luma(frame, point.x, point.y)
-                if (if (frameIsLight) brightness > threshold else brightness < threshold) {
+                val u = if (origin.first == 0.0) distance * uScale * path.u else 1 - distance * uScale * path.u
+                val v = if (origin.second == 0.0) distance * vScale * path.v else 1 - distance * vScale * path.v
+                if (isMaterial(bilinearPoint(corners, u, v))) {
                     lastMaterial = distance
                     backgroundRun = 0
                 } else if (++backgroundRun >= 2) break
@@ -251,7 +312,7 @@ internal class Open3DPCFrameDecoder(
             runs[corner] = lastMaterial
         }
         runs.sort()
-        return runs[3] >= 0.03 && runs[3] >= runs[2] * 1.6
+        return runs[3] >= 0.03 && runs[3] >= runs[2] * path.lead
     }
 
     private companion object {

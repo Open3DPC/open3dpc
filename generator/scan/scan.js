@@ -217,12 +217,12 @@ function outline(readings, map) {
   }
 }
 
-function show({ bits, value, rows, columns }) {
+function show({ bits, value, rows, columns, twoSided, mirrored }) {
   const text = value === null ? '(empty)' : String(value);
   $('value').textContent = text;
   $('value').classList.toggle('long', text.length > 9);
-  $('facts').textContent = `${bits.length} bits · ${rows} × ${columns} · ${bits.length > 24 ? `${bits.slice(0, 24)}…` : bits}`;
-  $('picture').innerHTML = svg(encode(bits, rows, columns));
+  $('facts').textContent = `${bits.length} bits · ${rows} × ${columns} · ${bits.length > 24 ? `${bits.slice(0, 24)}…` : bits}${twoSided ? ` · V3${mirrored ? ', seen from behind' : ''}` : ''}`;
+  $('picture').innerHTML = svg(encode(bits, rows, columns, { twoSided }));
   $('copy').textContent = 'Copy';
   $('copy').onclick = async () => { try { await navigator.clipboard.writeText(text); $('copy').textContent = 'Copied'; } catch { $('copy').textContent = 'Could not copy'; } };
   $('result').hidden = false;

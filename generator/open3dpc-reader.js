@@ -1,11 +1,11 @@
-// Open3DPC v2 reader for the browser and Node. No dependencies.
+// Open3DPC v2 and v3 reader for the browser and Node. No dependencies.
 // Copyright 2026 Roman Simonov. Licensed under the Apache License, Version 2.0.
 //
 // A port of the Kotlin reader in kotlin/open3dpc, the same stages and constants in the same order.
 // docs/reader-pipeline.md explains each stage. One difference: a camera gives the browser RGB, so a
 // rectified picture is sampled from RGB directly and not rebuilt from luma and chroma.
 
-import { decode, isValidGeometry } from './open3dpc.js';
+import { decode, isValidGeometry, isValidTwoSidedGeometry } from './open3dpc.js';
 
 // Math.min and Math.max accept lists; the hot paths below use comparisons instead.
 const { abs, ceil, floor, hypot, max, min, trunc } = Math;
@@ -16,15 +16,16 @@ const clamp = (value, low, high) => (value < low ? low : value > high ? high : v
 const distance = (a, b) => hypot(a.x - b.x, a.y - b.y);
 const sum = (values) => values.reduce((total, value) => total + value, 0);
 
-// ---------------------------------------------------------------- protocol, v2.md §§5, 6, 9
+// ---------------------------------------------------------------- protocol, v2.md §§5, 6, 9 and v3.md §9
 
 /**
  * The payload of a sampled matrix, rows of `0`, `1` and one `O`, in any of four rotations.
- * Returns `{ stage: 'validated', bits, rows, columns }`, or the stage it failed at.
+ * `thick` names the thick sides of the frame as sampled: null, 'sides' or 'ends'.
+ * Returns `{ stage: 'validated', bits, rows, columns, twoSided, mirrored }`, or the stage it failed at.
  */
-export function validate(matrix) {
-  const { error, payload, h, w } = decode(matrix);
-  if (!error) return { stage: 'validated', bits: payload, rows: h, columns: w };
+export function validate(matrix, thick = null) {
+  const { error, payload, h, w, twoSided, mirrored } = decode(matrix, thick);
+  if (!error) return { stage: 'validated', bits: payload, rows: h, columns: w, twoSided, mirrored };
   return { stage: { invalid_orientation: 'orientation', invalid_geometry: 'geometry', crc_mismatch: 'crc', empty_data_region: 'emptyDataRegion' }[error] };
 }
 
@@ -584,8 +585,34 @@ const median = (values) => (values.length ? values.slice().sort((a, b) => a - b)
 /** The thinner of two medians: the thicker one may have data against it. */
 const thinner = (near, far) => (near !== null && far !== null ? min(near, far) : near ?? far);
 
-/** Whether exactly one corner has material running inwards: the orientation square. */
-function singleCornerStep(width, height, steps, isMaterial) {
+/**
+ * How a frame can be built, v3.md §3: the thickness of its left and right sides (`x`) and of its top and
+ * bottom (`y`), in modules. A two-sided code shows its thick pair left and right, or, turned a quarter, at
+ * the ends.
+ */
+const THIN = { thick: null, x: 0.5, y: 0.5 };
+const THICK_SIDES = { thick: 'sides', x: 1, y: 0.5 };
+const THICK_ENDS = { thick: 'ends', x: 0.5, y: 1 };
+/** A two-sided frame is tried from this ratio of the two thicknesses on; perspective alone reaches it too. */
+const THICK_RATIO = 1.2;
+/** With no module to measure against, a ratio above this is not a frame of one thickness. */
+const THIN_RATIO_LIMIT = 1.6;
+/** The thicknesses differ by half a module or not at all, and glare takes the same off both: halfway between. */
+const THICK_TOLERANCE = 0.25;
+
+const frameKinds = (horizontal, vertical) => [THIN,
+  ...(horizontal >= vertical * THICK_RATIO ? [THICK_SIDES] : []), ...(vertical >= horizontal * THICK_RATIO ? [THICK_ENDS] : [])];
+
+/**
+ * Whether exactly one corner has material running inwards: the orientation square. A straight diagonal
+ * leaves the corner of a thick side at M and the square at 1.5M, too close to tell; one that goes twice
+ * as fast across the thick side tells them apart, 0.5M against M.
+ */
+const singleCornerStep = (width, height, steps, isMaterial) => straightCornerStep(width, height, steps, isMaterial)
+  || cornerStep(width, height, steps, isMaterial, [2, 1, 1.4]) || cornerStep(width, height, steps, isMaterial, [1, 2, 1.4]);
+const straightCornerStep = (width, height, steps, isMaterial) => cornerStep(width, height, steps, isMaterial, [1, 1, 1.6]);
+
+function cornerStep(width, height, steps, isMaterial, [across, down, lead]) {
   const shortest = min(width, height);
   if (!(shortest > 0)) return false;
   const uScale = shortest / width;
@@ -595,11 +622,13 @@ function singleCornerStep(width, height, steps, isMaterial) {
     let background = 0;
     for (let i = 1; i <= steps; i++) {
       const d = (0.45 * i) / steps;
-      if (isMaterial(ou === 0 ? d * uScale : 1 - d * uScale, ov === 0 ? d * vScale : 1 - d * vScale)) { last = d; background = 0; } else if (++background >= 2) break;
+      const du = (d * uScale * across) / max(across, down);
+      const dv = (d * vScale * down) / max(across, down);
+      if (isMaterial(ou === 0 ? du : 1 - du, ov === 0 ? dv : 1 - dv)) { last = d; background = 0; } else if (++background >= 2) break;
     }
     return last;
   }).sort((a, b) => a - b);
-  return runs[3] >= 0.03 && runs[3] >= runs[2] * 1.6;
+  return runs[3] >= 0.03 && runs[3] >= runs[2] * lead;
 }
 
 /** Accepted shapes as `[rows, columns]`, each also turned a quarter: the picture may hold the code on its side. */
@@ -616,26 +645,31 @@ const HINTED_EDGE_LIMIT = 0.12;
 /** Glare only thins material, so a module measured from a run of it is short, never long: the range allowed. */
 const HINTED_RUN_RANGE = [0.9, 1.6];
 
+/** Whether a grid seen in this frame can be a code: thick sides say which way the rows run. */
+const fits = ({ thick }, rows, columns) => (thick === 'sides' ? isValidTwoSidedGeometry(rows, columns)
+  : thick === 'ends' ? isValidTwoSidedGeometry(columns, rows) : isValidGeometry(rows, columns) || isValidGeometry(columns, rows));
+
 /**
  * The accepted shapes this frame can be, each at the module its own frame gives. Glare that thins the
- * frame shrinks the outside and widens the opening by the same amount, so their mean, (W + 1.5) modules,
- * holds still: the module does not depend on a measurement glare can move. A shape is kept while the
+ * frame shrinks the outside and widens the opening by the same amount, so their mean, (W + 1.5) modules
+ * for a thin frame, holds still: the module does not depend on a measurement glare can move. A shape is kept while the
  * module it gives across and down agree and stay near what was measured, so the hint never forces a
  * picture into a shape it does not have: a shape one row too many gives a module shorter than any glare
  * explains. The checksum still decides.
  */
-function hintedGeometries(shapes, width, height, openWidth, openHeight, mx, my, edgeMeasured) {
+function hintedGeometries(shapes, frame, width, height, openWidth, openHeight, mx, my, edgeMeasured) {
   const geometries = [];
   for (const [rows, columns] of shapes) {
-    const across = (width + openWidth) / (2 * columns + 3);
-    const down = (height + openHeight) / (2 * rows + 3);
+    if (!fits(frame, rows, columns)) continue;
+    const across = (width + openWidth) / (2 * (columns + 1 + frame.x));
+    const down = (height + openHeight) / (2 * (rows + 1 + frame.y));
     const aspect = abs(across / down - 1);
     const ratios = [across / mx, down / my];
     const agrees = edgeMeasured
       ? ratios.every((ratio) => abs(ratio - 1) <= HINTED_EDGE_LIMIT)
       : ratios.every((ratio) => ratio >= HINTED_RUN_RANGE[0] && ratio <= HINTED_RUN_RANGE[1]);
-    const hm = width / (columns + 2);
-    const vm = height / (rows + 2);
+    const hm = width / (columns + 1 + 2 * frame.x);
+    const vm = height / (rows + 1 + 2 * frame.y);
     if (min(hm, vm) < 2.5 || aspect > HINTED_ASPECT_LIMIT || !agrees) continue;
     const scaleError = edgeMeasured ? max(...ratios.map((ratio) => abs(ratio - 1))) : aspect;
     geometries.push([rows, columns, hm, vm, scaleError]);
@@ -644,13 +678,13 @@ function hintedGeometries(shapes, width, height, openWidth, openHeight, mx, my, 
 }
 
 /** The material ring inside the proposal's neighbourhood, innermost sound ring first. */
-function refinedOuterFrame(image) {
+function refinedOuterFrames(image) {
   const { width, height } = image;
   const shortestSide = min(width, height);
-  if (shortestSide < 24) return null;
+  if (shortestSide < 24) return [];
   const probe = max(1, shortestSide / 220);
   const field = thresholdField(image, probe);
-  if (field.contrast < 28) return null;
+  if (field.contrast < 28) return [];
 
   const material = (x, y, span, light, minimumHalf = 1) => {
     const brightness = image.brightness(x, y, span, minimumHalf);
@@ -699,7 +733,7 @@ function refinedOuterFrame(image) {
     return thinner(median(runs([0.20, 0.28, 0.36, 0.44])), median(runs([0.56, 0.64, 0.72, 0.80])));
   };
 
-  const refined = ({ l, r, t, b, light }) => {
+  const refined = ({ l, r, t, b, light }, thick) => {
     const left = materialRun(l, true, light, t / height, b / height);
     const right = materialRun(r, true, light, t / height, b / height);
     const top = materialRun(t, false, light, l / width, r / width);
@@ -707,7 +741,10 @@ function refinedOuterFrame(image) {
     if (left === null || right === null || top === null || bottom === null) return null;
     const outerWidth = r - l + (left + right) / 2;
     const outerHeight = b - t + (top + bottom) / 2;
-    if (max(left, right, top, bottom) > min(outerWidth, outerHeight) * 0.18 ||
+    // The thick pair of a two-sided frame is held to the limit at half its thickness.
+    const thickSides = thick && min(left, right) > max(top, bottom) * 1.5;
+    const thickEnds = thick && min(top, bottom) > max(left, right) * 1.5;
+    if (max(...[left, right].map((v) => (thickSides ? v / 2 : v)), ...[top, bottom].map((v) => (thickEnds ? v / 2 : v))) > min(outerWidth, outerHeight) * 0.18 ||
       abs(left - right) / max(left, right) > 0.55 || abs(top - bottom) / max(top, bottom) > 0.55) return null;
     const hits = (points) => points.filter(([x, y]) => material(x, y, probe, light)).length;
     // A row of data cells can score as a side of the ring. Only a frame side reaches its neighbours:
@@ -716,7 +753,9 @@ function refinedOuterFrame(image) {
     const inside = [0.22, 0.36, 0.50, 0.64, 0.78].flatMap((f) => {
       const x = l + (r - l) * f;
       const y = t + (b - t) * f;
-      return [[l + left * 0.9, y], [r - right * 0.9, y], [x, t + top * 0.9], [x, b - bottom * 0.9]];
+      const across = thickSides ? 0.7 : 0.9;
+      const down = thickEnds ? 0.7 : 0.9;
+      return [[l + left * across, y], [r - right * across, y], [x, t + top * down], [x, b - bottom * down]];
     });
     if (1 - hits(inside) / inside.length < 0.65) return null;
     const minX = max(l - left / 2, 0);
@@ -756,17 +795,26 @@ function refinedOuterFrame(image) {
         }
         const interior = opposite / 49;
         if (sum(scores) / 4 + interior * 0.30 < 0.80 || interior < 0.12) continue;
-        if (!singleCornerStep(r - l, b - t, 24, (u, v) => material(l + (r - l) * u, t + (b - t) * v, probe, light))) continue;
-        rings.push({ l, r, t, b, light, area: (r - l) * (b - t) });
+        const isMaterial = (u, v) => material(l + (r - l) * u, t + (b - t) * v, probe, light);
+        const straight = straightCornerStep(r - l, b - t, 24, isMaterial);
+        if (!straight && !singleCornerStep(r - l, b - t, 24, isMaterial)) continue;
+        rings.push({ l, r, t, b, light, straight, area: (r - l) * (b - t) });
       }
     }
   }
   rings.sort((a, b) => a.area - b.area);
-  for (const ring of rings) {
-    const result = refined(ring);
-    if (result) return result;
+  // The rules of a frame of one thickness first: the wider ones let a dark row of cells pass for a side, now and
+  // then, so they get a turn of their own, for a two-sided frame.
+  const found = [];
+  for (const thick of [false, true]) {
+    for (const ring of rings) {
+      const result = thick || ring.straight ? refined(ring, thick) : null;
+      if (!result) continue;
+      if (!found.some(({ x, y, width: w, height: h }) => x === result.x && y === result.y && w === result.width && h === result.height)) found.push(result);
+      break;
+    }
   }
-  return null;
+  return found;
 }
 
 function samplingPriority(result) {
@@ -863,151 +911,161 @@ function sampleCore(image, shapes = null) {
       continue;
     }
 
-    let mx = horizontal * 2;
-    let my = vertical * 2;
-    // Whether the module was measured between two edges of one kind, so that glare cannot have moved it.
-    let edgeMeasured = false;
-    const cornerRun = (corner, alongX, across) => {
-      const step = max(0.5, shortestSide / 240);
-      const side = alongX ? width : height;
-      let last = 0;
-      let background = 0;
-      for (let d = 0; d <= side * 0.6; d += step) {
-        const along = (alongX ? corner.x : corner.y) > 0 ? d : side - d;
-        if (materialAt(alongX ? along : across, alongX ? across : along, 0, 0)) { last = d; background = 0; } else if (++background >= 2) break;
-      }
-      return last;
-    };
-    const blocks = CORNERS.map((corner) => {
-      const x = cornerRun(corner, true, corner.y > 0 ? my : height - my);
-      const y = cornerRun(corner, false, corner.x > 0 ? mx : width - mx);
-      return { x, y, least: min(x, y) };
-    });
-    let best = 0;
-    for (let i = 1; i < 4; i++) if (blocks[best].least < blocks[i].least) best = i;
-    const medianOther = blocks.filter((_, i) => i !== best).map((block) => block.least).sort((a, b) => a - b)[1];
-    const blockMx = blocks[best].x / 1.5;
-    const blockMy = blocks[best].y / 1.5;
-    const plausible = (ratio) => ratio > 0.55 && ratio < 1.9;
-    if (blocks[best].least >= medianOther * 1.8 && plausible(blockMx / mx) && plausible(blockMy / my)) {
-      mx = 0.9 * blockMx + 0.1 * mx;
-      my = 0.9 * blockMy + 0.1 * my;
-      // The frame's inner edge and the feature's far edge both turn material into background, so blur or
-      // glare that moves one moves the other the same way: their distance is M itself. Thickness and the
-      // corner block are runs of material, and glare shrinks both.
-      const corner = CORNERS[best];
-      const featureEdge = (alongX) => {
-        const runs = [];
-        for (const f of [0.3, 0.5, 0.7]) {
-          const run = alongX
-            ? transition(corner.x > 0 ? 0 : width - 1, corner.y > 0 ? vertical + f * my : height - vertical - f * my, corner.x > 0 ? 1 : -1, 0, width * 0.6)
-            : transition(corner.x > 0 ? horizontal + f * mx : width - horizontal - f * mx, corner.y > 0 ? 0 : height - 1, 0, corner.y > 0 ? 1 : -1, height * 0.6);
-          if (run !== null) runs.push(run);
+    for (const frame of frameKinds(horizontal, vertical)) {
+      let mx = horizontal / frame.x;
+      let my = vertical / frame.y;
+      // Whether the module was measured between two edges of one kind, so that glare cannot have moved it.
+      let edgeMeasured = false;
+      const cornerRun = (corner, alongX, across) => {
+        const step = max(0.5, shortestSide / 240);
+        const side = alongX ? width : height;
+        let last = 0;
+        let background = 0;
+        for (let d = 0; d <= side * 0.6; d += step) {
+          const along = (alongX ? corner.x : corner.y) > 0 ? d : side - d;
+          if (materialAt(alongX ? along : across, alongX ? across : along, 0, 0)) { last = d; background = 0; } else if (++background >= 2) break;
         }
-        return runs.length >= 2 ? median(runs) : null;
+        return last;
       };
-      const featureX = featureEdge(true);
-      const featureY = featureEdge(false);
-      const edgeMx = featureX === null ? null : featureX - (corner.x > 0 ? left : right);
-      const edgeMy = featureY === null ? null : featureY - (corner.y > 0 ? top : bottom);
-      if (edgeMx !== null && edgeMy !== null && abs(edgeMx / mx - 1) < 0.3 && abs(edgeMy / my - 1) < 0.3) {
-        mx = edgeMx;
-        my = edgeMy;
-        edgeMeasured = true;
-      }
-    }
-    // The opening inside the frame is (W + 1) × (H + 1) modules whatever the blur: both of its edges move
-    // with the material. The whole frame, (W + 2) × (H + 2), grows and shrinks with it.
-    const openWidth = width - left - right;
-    const openHeight = height - top - bottom;
-    const span = min(mx, my) * 0.12;
-
-    const blockScore = (corner, hm, vm) => {
-      const x = corner.x > 0 ? horizontal : width - horizontal - hm;
-      const y = corner.y > 0 ? vertical : height - vertical - vm;
-      return materialFraction(x + hm / 2, y + vm / 2, hm * 0.34, vm * 0.34, span);
-    };
-    const markers = (hm, vm) => CORNERS.filter((corner) => blockScore(corner, hm, vm) >= 0.88);
-    const measuredMarkers = markers(mx, my);
-    // With the shapes known, each one is tried at the module its own frame gives, so a module measured
-    // wrong under glare cannot reject the code here.
-    if (measuredMarkers.length !== 1 && !shapes) {
-      diagnose(true, null);
-      reject(measuredMarkers.length ? 'ambiguous frame-attached corner markers' : 'no unique frame-attached marker', 3);
-      continue;
-    }
-    diagnose(true, measuredMarkers.length === 1 ? blockScore(measuredMarkers[0], mx, my) : null);
-
-    const geometries = shapes ? hintedGeometries(shapes, width, height, openWidth, openHeight, mx, my, edgeMeasured) : [];
-    if (!shapes) for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
-      const rows = round(openHeight / my) - 1 + dr;
-      const columns = round(openWidth / mx) - 1 + dc;
-      if (!isValidGeometry(rows, columns) && !isValidGeometry(columns, rows)) continue;
-      const hm = width / (columns + 2);
-      const vm = height / (rows + 2);
-      const scaleError = max(abs(openWidth / (columns + 1) / mx - 1), abs(openHeight / (rows + 1) / my - 1));
-      if (min(hm, vm) < 2.5 || scaleError > 0.20) continue;
-      geometries.push([rows, columns, hm, vm, scaleError]);
-    }
-    if (!geometries.length) { reject(shapes ? 'frame fits none of the accepted shapes' : 'frame scale does not fit a protocol-valid grid', 5); continue; }
-
-    for (const [rows, columns, hm, vm, scaleError] of geometries) {
-      const found = markers(hm, vm);
-      if (found.length !== 1 || (!shapes && found[0].id !== measuredMarkers[0].id)) { reject('corner marker does not agree with measured frame scale', 5); continue; }
-      const marker = found[0];
-      const markerScore = blockScore(marker, hm, vm);
-      const markerRow = marker.y > 0 ? 0 : rows - 1;
-      const markerColumn = marker.x > 0 ? 0 : columns - 1;
-
-      let frameHits = 0;
-      for (let i = 1; i <= 18; i++) {
-        const x = (width * i) / 19;
-        const y = (height * i) / 19;
-        if (materialAt(x, vm * 0.25, span)) frameHits++;
-        if (materialAt(x, height - vm * 0.25, span)) frameHits++;
-        if (materialAt(hm * 0.25, y, span)) frameHits++;
-        if (materialAt(width - hm * 0.25, y, span)) frameHits++;
-      }
-      const frameScore = frameHits / 72;
-      if (frameScore < 0.76) { reject('outer frame is not continuous', 2); continue; }
-      failure.physical = true;
-
-      const px = (inset) => (marker.x > 0 ? inset : width - inset);
-      const py = (inset) => (marker.y > 0 ? inset : height - inset);
-      const quiet = [[px(1.75 * hm), py(vm)], [px(hm), py(1.75 * vm)], [px(1.75 * hm), py(1.75 * vm)]];
-      const clear = ([x, y]) => !materialAt(x, y, span);
-      if (!quiet.every(clear)) { reject('marker-to-module background band missing', 3); continue; }
-      for (let row = 0; row < rows; row++) for (let column = 0; column < columns; column++) {
-        if (row === markerRow && column === markerColumn) continue;
-        const cx = (column + 1.5) * hm;
-        const cy = (row + 1.5) * vm;
-        if (column === 0) quiet.push([0.75 * hm, cy]);
-        if (column === columns - 1) quiet.push([width - 0.75 * hm, cy]);
-        if (row === 0) quiet.push([cx, 0.75 * vm]);
-        if (row === rows - 1) quiet.push([cx, height - 0.75 * vm]);
-      }
-      const quietScore = quiet.filter(clear).length / quiet.length;
-      if (quietScore < 0.84) { reject('background band between frame and modules missing', 3); continue; }
-
-      let confidence = 1;
-      const matrix = [];
-      for (let row = 0; row < rows; row++) {
-        let line = '';
-        for (let column = 0; column < columns; column++) {
-          if (row === markerRow && column === markerColumn) { line += 'O'; continue; }
-          const fraction = materialFraction((column + 1.5) * hm, (row + 1.5) * vm, hm * 0.30, vm * 0.30, span);
-          confidence = min(confidence, abs(fraction - 0.5) * 2);
-          line += fraction >= 0.5 ? '1' : '0';
-        }
-        matrix.push(line);
-      }
-      if (confidence < 0.30) { reject('ambiguous cell', 4); continue; }
-      candidates.push({
-        matrix, rows, columns, frameScore, markerScore, confidence,
-        score: 0.45 * frameScore + 0.25 * markerScore + 0.20 * quietScore + 0.10 * confidence,
-        scaleError,
-        edgeMeasured: edgeMeasured || shapes !== null,
+      const blocks = CORNERS.map((corner) => {
+        const x = cornerRun(corner, true, corner.y > 0 ? (frame.y + 0.5) * my : height - (frame.y + 0.5) * my);
+        const y = cornerRun(corner, false, corner.x > 0 ? (frame.x + 0.5) * mx : width - (frame.x + 0.5) * mx);
+        return { x, y, least: min(x, y) };
       });
+      let best = 0;
+      for (let i = 1; i < 4; i++) if (blocks[best].least < blocks[i].least) best = i;
+      const medianOther = blocks.filter((_, i) => i !== best).map((block) => block.least).sort((a, b) => a - b)[1];
+      const blockMx = blocks[best].x / (1 + frame.x);
+      const blockMy = blocks[best].y / (1 + frame.y);
+      const plausible = (ratio) => ratio > 0.55 && ratio < 1.9;
+      if (blocks[best].least >= medianOther * (frame.thick ? 1.3 : 1.8) && plausible(blockMx / mx) && plausible(blockMy / my)) {
+        mx = 0.9 * blockMx + 0.1 * mx;
+        my = 0.9 * blockMy + 0.1 * my;
+        // The frame's inner edge and the feature's far edge both turn material into background, so blur or
+        // glare that moves one moves the other the same way: their distance is M itself. Thickness and the
+        // corner block are runs of material, and glare shrinks both.
+        const corner = CORNERS[best];
+        const featureEdge = (alongX) => {
+          const runs = [];
+          for (const f of [0.3, 0.5, 0.7]) {
+            const run = alongX
+              ? transition(corner.x > 0 ? 0 : width - 1, corner.y > 0 ? vertical + f * my : height - vertical - f * my, corner.x > 0 ? 1 : -1, 0, width * 0.6)
+              : transition(corner.x > 0 ? horizontal + f * mx : width - horizontal - f * mx, corner.y > 0 ? 0 : height - 1, 0, corner.y > 0 ? 1 : -1, height * 0.6);
+            if (run !== null) runs.push(run);
+          }
+          return runs.length >= 2 ? median(runs) : null;
+        };
+        const featureX = featureEdge(true);
+        const featureY = featureEdge(false);
+        const edgeMx = featureX === null ? null : featureX - (corner.x > 0 ? left : right);
+        const edgeMy = featureY === null ? null : featureY - (corner.y > 0 ? top : bottom);
+        if (edgeMx !== null && edgeMy !== null && abs(edgeMx / mx - 1) < 0.3 && abs(edgeMy / my - 1) < 0.3) {
+          mx = edgeMx;
+          my = edgeMy;
+          edgeMeasured = true;
+        }
+      }
+      // Which frame this is, by the difference of the two thicknesses in modules, each measured along its own
+      // axis: perspective cannot change it, and glare thins both alike.
+      const difference = horizontal / mx - vertical / my;
+      if (edgeMeasured ? abs(difference - (frame.x - frame.y)) > THICK_TOLERANCE : frame.thick || max(horizontal / vertical, vertical / horizontal) > THIN_RATIO_LIMIT) {
+        reject('frame sides do not fit this kind of frame', 2);
+        continue;
+      }
+      // The opening inside the frame is (W + 1) × (H + 1) modules whatever the blur: both of its edges move
+      // with the material. The whole frame, (W + 2) × (H + 2) when thin, grows and shrinks with it.
+      const openWidth = width - left - right;
+      const openHeight = height - top - bottom;
+      const span = min(mx, my) * 0.12;
+
+      const blockScore = (corner, hm, vm) => {
+        const x = corner.x > 0 ? horizontal : width - horizontal - hm;
+        const y = corner.y > 0 ? vertical : height - vertical - vm;
+        return materialFraction(x + hm / 2, y + vm / 2, hm * 0.34, vm * 0.34, span);
+      };
+      const markers = (hm, vm) => CORNERS.filter((corner) => blockScore(corner, hm, vm) >= 0.88);
+      const measuredMarkers = markers(mx, my);
+      // With the shapes known, each one is tried at the module its own frame gives, so a module measured
+      // wrong under glare cannot reject the code here.
+      if (measuredMarkers.length !== 1 && !shapes) {
+        diagnose(true, null);
+        reject(measuredMarkers.length ? 'ambiguous frame-attached corner markers' : 'no unique frame-attached marker', 3);
+        continue;
+      }
+      diagnose(true, measuredMarkers.length === 1 ? blockScore(measuredMarkers[0], mx, my) : null);
+
+      const geometries = shapes ? hintedGeometries(shapes, frame, width, height, openWidth, openHeight, mx, my, edgeMeasured) : [];
+      if (!shapes) for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+        const rows = round(openHeight / my) - 1 + dr;
+        const columns = round(openWidth / mx) - 1 + dc;
+        if (!fits(frame, rows, columns)) continue;
+        const hm = width / (columns + 1 + 2 * frame.x);
+        const vm = height / (rows + 1 + 2 * frame.y);
+        const scaleError = max(abs(openWidth / (columns + 1) / mx - 1), abs(openHeight / (rows + 1) / my - 1));
+        if (min(hm, vm) < 2.5 || scaleError > 0.20) continue;
+        geometries.push([rows, columns, hm, vm, scaleError]);
+      }
+      if (!geometries.length) { reject(shapes ? 'frame fits none of the accepted shapes' : 'frame scale does not fit a protocol-valid grid', 5); continue; }
+
+      for (const [rows, columns, hm, vm, scaleError] of geometries) {
+        const found = markers(hm, vm);
+        if (found.length !== 1 || (!shapes && found[0].id !== measuredMarkers[0].id)) { reject('corner marker does not agree with measured frame scale', 5); continue; }
+        const marker = found[0];
+        const markerScore = blockScore(marker, hm, vm);
+        const markerRow = marker.y > 0 ? 0 : rows - 1;
+        const markerColumn = marker.x > 0 ? 0 : columns - 1;
+
+        let frameHits = 0;
+        for (let i = 1; i <= 18; i++) {
+          const x = (width * i) / 19;
+          const y = (height * i) / 19;
+          if (materialAt(x, (vm * frame.y) / 2, span)) frameHits++;
+          if (materialAt(x, height - (vm * frame.y) / 2, span)) frameHits++;
+          if (materialAt((hm * frame.x) / 2, y, span)) frameHits++;
+          if (materialAt(width - (hm * frame.x) / 2, y, span)) frameHits++;
+        }
+        const frameScore = frameHits / 72;
+        if (frameScore < 0.76) { reject('outer frame is not continuous', 2); continue; }
+        failure.physical = true;
+
+        const px = (inset) => (marker.x > 0 ? inset : width - inset);
+        const py = (inset) => (marker.y > 0 ? inset : height - inset);
+        const quiet = [[px((frame.x + 1.25) * hm), py((frame.y + 0.5) * vm)], [px((frame.x + 0.5) * hm), py((frame.y + 1.25) * vm)],
+          [px((frame.x + 1.25) * hm), py((frame.y + 1.25) * vm)]];
+        const clear = ([x, y]) => !materialAt(x, y, span);
+        if (!quiet.every(clear)) { reject('marker-to-module background band missing', 3); continue; }
+        for (let row = 0; row < rows; row++) for (let column = 0; column < columns; column++) {
+          if (row === markerRow && column === markerColumn) continue;
+          const cx = (column + 1 + frame.x) * hm;
+          const cy = (row + 1 + frame.y) * vm;
+          if (column === 0) quiet.push([(frame.x + 0.25) * hm, cy]);
+          if (column === columns - 1) quiet.push([width - (frame.x + 0.25) * hm, cy]);
+          if (row === 0) quiet.push([cx, (frame.y + 0.25) * vm]);
+          if (row === rows - 1) quiet.push([cx, height - (frame.y + 0.25) * vm]);
+        }
+        const quietScore = quiet.filter(clear).length / quiet.length;
+        if (quietScore < 0.84) { reject('background band between frame and modules missing', 3); continue; }
+
+        let confidence = 1;
+        const matrix = [];
+        for (let row = 0; row < rows; row++) {
+          let line = '';
+          for (let column = 0; column < columns; column++) {
+            if (row === markerRow && column === markerColumn) { line += 'O'; continue; }
+            const fraction = materialFraction((column + 1 + frame.x) * hm, (row + 1 + frame.y) * vm, hm * 0.30, vm * 0.30, span);
+            confidence = min(confidence, abs(fraction - 0.5) * 2);
+            line += fraction >= 0.5 ? '1' : '0';
+          }
+          matrix.push(line);
+        }
+        if (confidence < 0.30) { reject('ambiguous cell', 4); continue; }
+        candidates.push({
+          matrix, thick: frame.thick, rows, columns, opening: { left, top, right: width - right, bottom: height - bottom }, module: { x: mx, y: my }, frameScore, markerScore, confidence,
+          score: 0.45 * frameScore + 0.25 * markerScore + 0.20 * quietScore + 0.10 * confidence,
+          scaleError,
+          edgeMeasured: edgeMeasured || shapes !== null,
+        });
+      }
     }
   }
 
@@ -1015,7 +1073,7 @@ function sampleCore(image, shapes = null) {
   const [best, runnerUp] = candidates;
   if (!best) return failure;
   const accepted = (sampled) => ({ sampled, rejection: '', rank: 0, measured: true, markerScore: sampled.markerScore, physical: true });
-  if (runnerUp && (runnerUp.rows !== best.rows || runnerUp.columns !== best.columns) && best.score - runnerUp.score < 0.06 &&
+  if (runnerUp && (runnerUp.rows !== best.rows || runnerUp.columns !== best.columns || runnerUp.thick !== best.thick) && best.score - runnerUp.score < 0.06 &&
     best.confidence - runnerUp.confidence < CELL_CONFIDENCE_TIE_BREAK) {
     const tied = candidates.filter((c) => best.score - c.score < 0.06).sort((a, b) => a.scaleError - b.scaleError);
     if (tied[0].edgeMeasured && tied[0].scaleError <= SCALE_AGREEMENT && tied[1].scaleError - tied[0].scaleError >= SCALE_SEPARATION) return accepted(tied[0]);
@@ -1026,10 +1084,13 @@ function sampleCore(image, shapes = null) {
 
 function sample(image, shapes) {
   const raw = sampleCore(image, shapes);
-  const refined = refinedOuterFrame(image);
-  if (!refined) return raw;
-  const registered = sampleCore(refined, shapes);
-  return (registered.physical || !raw.physical) && registered.measured ? { ...registered, crop: refined } : raw;
+  let best = null;
+  for (const crop of refinedOuterFrames(image)) {
+    const registered = { ...sampleCore(crop, shapes), crop };
+    if (registered.sampled) { best = registered; break; }
+    if (registered.measured && (!best?.measured || (registered.physical && !best.physical))) best = registered;
+  }
+  return best?.measured && (best.physical || !raw.physical) ? best : raw;
 }
 
 /** Brightness first; hue is a second attempt, selected by outcome and never by a statistic. */
@@ -1042,7 +1103,7 @@ function sampleOnEitherAxis(image, shapes = null) {
 
 function judged({ sampled, rejection }) {
   if (!sampled) return { stage: rejection === 'ambiguous cell' ? 'ambiguousCell' : 'sampling', detail: rejection };
-  return { ...validate(sampled.matrix), frameScore: sampled.frameScore, detail: '' };
+  return { ...validate(sampled.matrix, sampled.thick), frameScore: sampled.frameScore, detail: '' };
 }
 
 /** The verdict on one picture that is already the code and nothing else, upright or turned. */
@@ -1081,15 +1142,64 @@ function brightnessIn(frame, corners) {
   };
 }
 
+const square = (left, top, right, bottom) => [{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }];
+
+/** From the pixels of a rectified picture to the pixels of the frame it was cut from, also outside the cut. */
+function toFrame(image, corners) {
+  const m = homography(square(0, 0, image.width - 1, image.height - 1), corners);
+  return m && ((p) => {
+    const w = m[6] * p.x + m[7] * p.y + 1;
+    return { x: (m[0] * p.x + m[1] * p.y + m[2]) / w, y: (m[3] * p.x + m[4] * p.y + m[5]) / w };
+  });
+}
+
 /** The frame of the code itself: a reading may come from a wider quadrilateral, refined inside. */
 function outlineOf({ corners, image, sampling: { crop } }) {
   const { x = 0, y = 0, width, height } = crop ?? image;
-  const square = (left, top, right, bottom) => [{ x: left, y: top }, { x: right, y: top }, { x: right, y: bottom }, { x: left, y: bottom }];
-  const m = homography(square(0, 0, image.width - 1, image.height - 1), corners);
-  return m ? square(x, y, x + width - 1, y + height - 1).map((p) => {
-    const w = m[6] * p.x + m[7] * p.y + 1;
-    return { x: (m[0] * p.x + m[1] * p.y + m[2]) / w, y: (m[3] * p.x + m[4] * p.y + m[5]) / w };
-  }) : corners;
+  const map = toFrame(image, corners);
+  return map ? square(x, y, x + width - 1, y + height - 1).map(map) : corners;
+}
+
+/**
+ * The thick pair of a two-sided frame that was cut short. A quadrilateral found on the opening of a code takes
+ * in a part of the frame that is as wide on all sides: the cells are where they should be, and the frame looks
+ * thin. So look at the picture itself, outwards from the opening. At 0.7M a thin side has ended and a thick one
+ * has not; at 1.25M both have. Returns `{ thick, corners }`, the corners of the whole frame, or null when the
+ * frame is thin.
+ */
+function cutShort(frame, corners, image, { sampled, crop }) {
+  const map = toFrame(image, corners);
+  if (!map) return null;
+  const { x: offsetX = 0, y: offsetY = 0 } = crop ?? {};
+  const { opening: { left, top, right, bottom }, module } = sampled;
+  const colour = (x, y) => {
+    const p = map({ x: x + offsetX, y: y + offsetY });
+    const px = round(p.x);
+    const py = round(p.y);
+    if (px < 0 || py < 0 || px >= frame.width || py >= frame.height) return null;
+    const at = py * frame.width + px;
+    return frame.rgba ? [frame.rgba[at * 4], frame.rgba[at * 4 + 1], frame.rgba[at * 4 + 2]] : [frame.luma[at]];
+  };
+  const apart = (a, b) => hypot(...a.map((v, i) => v - b[i]));
+  // The share of the points along one side where the frame is M thick, not M/2 and not more.
+  const thickShare = (at, from, to, step, upright) => {
+    let hits = 0;
+    let seen = 0;
+    for (let i = 1; i <= 9; i++) {
+      const along = from + ((to - from) * i) / 10;
+      const [gap, side, beyond, outside] = [-0.25, 0.25, 0.7, 1.25].map((d) => (upright ? colour(at + d * step, along) : colour(along, at + d * step)));
+      if (!gap || !side || !beyond || !outside) continue;
+      seen++;
+      if (apart(beyond, side) < apart(beyond, gap) && apart(outside, gap) < apart(outside, side)) hits++;
+    }
+    return seen >= 5 ? hits / seen : 0;
+  };
+  const pair = (one, other) => (min(one, other) >= 0.2 ? (one + other) / 2 : 0);
+  const sides = pair(thickShare(left, top, bottom, -module.x, true), thickShare(right, top, bottom, module.x, true));
+  const ends = pair(thickShare(top, left, right, -module.y, false), thickShare(bottom, left, right, module.y, false));
+  if (abs(sides - ends) < 0.5) return null;
+  const { thick, x, y } = sides > ends ? THICK_SIDES : THICK_ENDS;
+  return { thick, corners: square(offsetX + left - x * module.x, offsetY + top - y * module.y, offsetX + right + x * module.x, offsetY + bottom + y * module.y).map(map) };
 }
 
 /** Null when the inside of the quadrilateral is one colour. */
@@ -1124,9 +1234,11 @@ function hasCornerStep(frame, corners, { threshold, light }) {
  *
  * `payloadLengths`: payload lengths your application understands. Set it: fewer accepted lengths means
  * fewer false reads. `geometries`: shapes it prints, as `[rows, columns]`. Both default to any.
+ * `requireTwoSided`: only codes with the two-sided frame of v3, whose mirror image is never misread.
  */
 export class Open3DPCReader {
-  constructor({ payloadLengths = null, geometries = null } = {}) {
+  constructor({ payloadLengths = null, geometries = null, requireTwoSided = false } = {}) {
+    this.requireTwoSided = requireTwoSided;
     this.payloadLengths = payloadLengths && new Set(payloadLengths);
     this.geometries = geometries && new Set(geometries.map(([rows, columns]) => `${rows}x${columns}`));
     this.shapes = geometries && shapeSet(geometries);
@@ -1138,14 +1250,16 @@ export class Open3DPCReader {
   }
 
   /**
-   * The codes in a frame, each valid by its checksum: `{ bits, value, rows, columns, corners, trackId }`.
-   * `bits` is the payload as `0` and `1`, `value` the same as a BigInt, `corners` the
+   * The codes in a frame, each valid by its checksum: `{ bits, value, rows, columns, twoSided, mirrored, corners, trackId }`.
+   * `bits` is the payload as `0` and `1`, `value` the same as a BigInt, `twoSided` whether the code has the
+   * two-sided frame, `mirrored` whether that code was seen from behind, `corners` the
    * outside of its frame, in image pixels. Pass the viewfinder as `roi`, `{ left, top, right, bottom }`: it bounds the work.
    */
   read(frame, roi = frame.bounds) {
-    return this.analyze(frame, roi).filter(({ stage, bits, rows, columns }) => stage === 'validated' &&
+    return this.analyze(frame, roi).filter(({ stage, bits, rows, columns, twoSided }) => stage === 'validated' && (twoSided || !this.requireTwoSided) &&
       (!this.payloadLengths || this.payloadLengths.has(bits.length)) && (!this.geometries || this.geometries.has(`${rows}x${columns}`)))
-      .map(({ bits, rows, columns, outline, trackId }) => ({ bits, value: bits ? BigInt(`0b${bits}`) : null, rows, columns, corners: outline, trackId }));
+      .map(({ bits, rows, columns, twoSided, mirrored, outline, trackId }) =>
+        ({ bits, value: bits ? BigInt(`0b${bits}`) : null, rows, columns, twoSided, mirrored, corners: outline, trackId }));
   }
 
   /** Everything that looked like a code, with the stage it reached. */
@@ -1205,13 +1319,16 @@ export class Open3DPCReader {
       if (known.sampling && (!selected || samplingPriority(selected.sampling) < samplingPriority(known.sampling))) selected = known;
     }
     if (!selected) return rejected('second-pass rectangle lacks opposite material');
-    return { ...judged(selected.sampling), corners: selected.corners, outline: outlineOf(selected) };
+    return { ...judged(selected.sampling), corners: selected.corners, outline: selected.whole ?? outlineOf(selected) };
   }
 
   register(frame, quad) {
     const corners = expanded(quad);
     const image = preflight(frame, quad) && rectify(frame, corners);
-    return { quad, corners, image, sampling: image ? sampleOnEitherAxis(image, this.shapes) : null };
+    const found = { quad, corners, image, sampling: image ? sampleOnEitherAxis(image, this.shapes) : null };
+    if (found.sampling?.sampled?.thick !== null) return found;
+    const whole = cutShort(frame, corners, image, found.sampling);
+    return whole ? { ...found, sampling: { ...found.sampling, sampled: { ...found.sampling.sampled, thick: whole.thick } }, whole: whole.corners } : found;
   }
 }
 

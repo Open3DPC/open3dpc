@@ -36,9 +36,52 @@ internal data class Open3DPCGates(
     }
 }
 
+/**
+ * How a frame can be built, spec/v3.md §3: the thickness of its left and right sides ([x]) and of its top
+ * and bottom ([y]), in modules. A two-sided code shows its thick pair left and right, or, turned a quarter,
+ * at the ends.
+ */
+internal enum class FrameKind(val x: Double, val y: Double) {
+    Thin(0.5, 0.5), ThickSides(1.0, 0.5), ThickEnds(0.5, 1.0);
+
+    /** Whether a grid seen in this frame can be a code: thick sides say which way the rows run. */
+    fun fits(rows: Int, columns: Int) = when (this) {
+        Thin -> validInSomeOrientation(rows, columns)
+        ThickSides -> Open3DPC.validTwoSided(rows, columns)
+        ThickEnds -> Open3DPC.validTwoSided(columns, rows)
+    }
+
+    companion object {
+        /** A two-sided frame is tried from this ratio of the two thicknesses on; perspective alone reaches it too. */
+        private const val THICK_RATIO = 1.2
+
+        fun possible(horizontal: Double, vertical: Double): List<FrameKind> = buildList {
+            add(Thin)
+            if (horizontal >= vertical * THICK_RATIO) add(ThickSides)
+            if (vertical >= horizontal * THICK_RATIO) add(ThickEnds)
+        }
+    }
+}
+
+/** One way in from a corner, with the lead the orientation square must have over the runner-up. */
+internal class CornerPath(across: Double, down: Double, val lead: Double) {
+    val u = across / max(across, down)
+    val v = down / max(across, down)
+
+    companion object {
+        /**
+         * A straight diagonal leaves the corner of a thick side at M and the orientation square at 1.5M, too close
+         * to tell; one that goes twice as fast across the thick side tells them apart, 0.5M against M.
+         */
+        val STRAIGHT = listOf(CornerPath(1.0, 1.0, 1.6))
+        val SKEWED = listOf(CornerPath(2.0, 1.0, 1.4), CornerPath(1.0, 2.0, 1.4))
+        val ALL = STRAIGHT + SKEWED
+    }
+}
+
 /** The physical layer's verdict with its reason, which [Open3DPC.validate] folds into a null. */
 internal sealed interface PhysicalVerdict {
-    data class Valid(val payload: String, val height: Int, val width: Int, val crc: String) : PhysicalVerdict
+    data class Valid(val payload: String, val height: Int, val width: Int, val crc: String, val twoSided: Boolean = false, val mirrored: Boolean = false) : PhysicalVerdict
     data object InvalidOrientation : PhysicalVerdict
     data object InvalidGeometry : PhysicalVerdict
     data object Malformed : PhysicalVerdict
@@ -46,8 +89,9 @@ internal sealed interface PhysicalVerdict {
     data object EmptyDataRegion : PhysicalVerdict
 }
 
-/** [Open3DPC.validate] with a typed verdict; prefers the turn whose geometry §4 admits. */
-internal fun validatePhysical(observed: List<String>): PhysicalVerdict {
+/** [Open3DPC.validate] with a typed verdict; prefers the turn whose geometry §4 admits. [frame] is the frame as observed. */
+internal fun validatePhysical(observed: List<String>, frame: FrameKind = FrameKind.Thin): PhysicalVerdict {
+    if (frame != FrameKind.Thin) return validateTwoSided(observed, frame)
     var rows = observed
     var first: List<String>? = null
     var normal: List<String>? = null
@@ -60,9 +104,34 @@ internal fun validatePhysical(observed: List<String>): PhysicalVerdict {
         rows = Open3DPC.rotate(rows)
     }
     val matrix = normal ?: first ?: return PhysicalVerdict.InvalidOrientation
+    if (!Open3DPC.valid(matrix.size, matrix[0].length)) return PhysicalVerdict.InvalidGeometry
+    return validateUpright(matrix)
+}
+
+/**
+ * spec/v3.md §9: with the orientation feature top left, a two-sided code has its thick sides left and right, and
+ * its mirror image has them at the ends. The feature is on the diagonal, so the transpose undoes the mirror.
+ */
+private fun validateTwoSided(observed: List<String>, frame: FrameKind): PhysicalVerdict {
+    if (observed.sumOf { row -> row.count { it == 'O' } } != 1) return PhysicalVerdict.InvalidOrientation
+    var rows = observed
+    var mirrored = frame == FrameKind.ThickEnds
+    for (turn in 0 until 4) {
+        if (rows[0][0] == 'O') {
+            val matrix = if (mirrored) Open3DPC.transpose(rows) else rows
+            if (!Open3DPC.validTwoSided(matrix.size, matrix[0].length)) return PhysicalVerdict.InvalidGeometry
+            val verdict = validateUpright(matrix)
+            return if (verdict is PhysicalVerdict.Valid) verdict.copy(twoSided = true, mirrored = mirrored) else verdict
+        }
+        rows = Open3DPC.rotate(rows)
+        mirrored = !mirrored
+    }
+    return PhysicalVerdict.InvalidOrientation
+}
+
+private fun validateUpright(matrix: List<String>): PhysicalVerdict {
     val h = matrix.size
     val w = matrix[0].length
-    if (!Open3DPC.valid(h, w)) return PhysicalVerdict.InvalidGeometry
     val width = min(h, 10)
     val data = StringBuilder()
     val crc = StringBuilder()

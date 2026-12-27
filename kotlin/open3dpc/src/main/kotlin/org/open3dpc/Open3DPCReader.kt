@@ -10,8 +10,13 @@ package org.open3dpc
  * @property columns columns it was printed with.
  * @property corners the area it was read from, slightly outside its frame, in frame pixels.
  * @property trackId the same number for one code followed over consecutive frames.
+ * @property twoSided whether the code has the two-sided frame of v3.
+ * @property mirrored whether that code was seen from behind; the payload is the right one.
  */
-data class Open3DPCReading(val bits: String, val rows: Int, val columns: Int, val corners: List<FramePoint>, val trackId: Long) {
+data class Open3DPCReading(
+    val bits: String, val rows: Int, val columns: Int, val corners: List<FramePoint>, val trackId: Long,
+    val twoSided: Boolean = false, val mirrored: Boolean = false,
+) {
     /** The payload as an unsigned integer, most significant bit first; null over 63 bits or when empty. */
     val value: Long? get() = if (bits.length in 1..63) bits.toLong(2) else null
 }
@@ -31,10 +36,12 @@ data class Open3DPCGeometry(val rows: Int, val columns: Int) {
  * @param payloadLengths payload lengths your application understands, null for any. Set it: fewer
  *   accepted lengths means fewer false reads.
  * @param geometries shapes your application prints, null for any valid one.
+ * @param requireTwoSided accept only codes with the two-sided frame of v3, whose mirror image is never misread.
  */
 class Open3DPCReader(
     private val payloadLengths: Set<Int>? = null,
     private val geometries: Set<Open3DPCGeometry>? = null,
+    private val requireTwoSided: Boolean = false,
 ) {
     private val decoder = Open3DPCFrameDecoder()
     /** The accepted shapes reach the sampler too: each is tried at the module its own frame gives. */
@@ -48,7 +55,8 @@ class Open3DPCReader(
             val bits = found.payload ?: return@mapNotNull null
             val geometry = Open3DPCGeometry(found.height ?: return@mapNotNull null, found.width ?: return@mapNotNull null)
             if (payloadLengths?.contains(bits.length) == false || geometries?.contains(geometry) == false) return@mapNotNull null
-            Open3DPCReading(bits, geometry.rows, geometry.columns, found.corners, found.trackId)
+            if (requireTwoSided && !found.twoSided) return@mapNotNull null
+            Open3DPCReading(bits, geometry.rows, geometry.columns, found.corners, found.trackId, found.twoSided, found.mirrored)
         }
 }
 

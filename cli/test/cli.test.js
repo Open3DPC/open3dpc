@@ -84,6 +84,17 @@ test('make --png draws a code that scan reads back; nozzle and passes set the mo
   assert.equal(run('scan', 'png/open3dpc-101101-2x5.png').out, 'png/open3dpc-101101-2x5.png\t2x5\t45\t101101');
 });
 
+test('make --v3 draws a code that reads the same from behind', async () => {
+  const made = run('make', '9999', '--v3', '--shape', '4x6', '--png', '--quiet-zone', '--out', 'v3');
+  assert.match(made.out, /^9999 · 14 bits · 4x6 V3 · 14\.4 x 9\.6 mm/);
+  await sharp(join(work, 'v3/open3dpc-9999-4x6-v3.png')).flop().toFile(join(work, 'v3/behind.png'));
+  assert.equal(run('scan', '--v3', 'v3/open3dpc-9999-4x6-v3.png', 'v3/behind.png').out,
+    'v3/open3dpc-9999-4x6-v3.png\t4x6\t9999\t10011100001111\tV3\nv3/behind.png\t4x6\t9999\t10011100001111\tV3, from behind');
+  assert.match(run('scan', '--v3', 'photos/inner/b.jpg').out, /\tno code$/);
+  assert.match(run('shapes', '9999', '--v3').out.split('\n')[1], /^4x5\tchecksum 4 bits\t14\.4 x 11\.2 mm/);
+  assert.equal(run('make', '1', '--length', '3', '--v3', '--shape', '1x6').status, 2);
+});
+
 test('shapes lists the shapes that hold a payload', () => {
   const lines = run('shapes', '9999').out.split('\n');
   assert.equal(lines[0], '9999 · 14 bits');

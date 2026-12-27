@@ -2,13 +2,15 @@
 
 package org.open3dpc
 
-/** The physical layer of spec/v2.md §§4–6 and 9 on text matrices: rows of `0`, `1` and one `O`, the orientation feature. */
+/** The physical layer of spec/v2.md §§4–6 and 9, and of spec/v3.md, on text matrices: rows of `0`, `1` and one `O`, the orientation feature. */
 object Open3DPC {
     private val polynomials = intArrayOf(0, 0x3, 0x7, 0xB, 0x13, 0x25, 0x67, 0xCB, 0x107, 0x2FB, 0x48F)
     /** Payload bits an `h` × `w` (rows × columns) matrix holds. */
     fun capacity(h: Int, w: Int) = h * w - minOf(h, 10) - 2
     /** Whether the geometry is a valid v2 one, §4. */
     fun valid(h: Int, w: Int) = h > 0 && w > 0 && capacity(h, w) >= 2 * minOf(h, 10)
+    /** Whether the geometry can have the two-sided frame of v3, §4: at least two rows and three columns. */
+    fun validTwoSided(h: Int, w: Int) = h >= 2 && w >= 3 && valid(h, w)
     fun crc(bits: String, height: Int): String {
         require(height > 0 && bits.all { it == '0' || it == '1' })
         val width = minOf(height, 10)
@@ -33,6 +35,7 @@ object Open3DPC {
     }
     /** A quarter turn clockwise. */
     fun rotate(rows: List<String>): List<String> = List(rows[0].length) { c -> rows.indices.reversed().map { r -> rows[r][c] }.joinToString("") }
+    internal fun transpose(rows: List<String>): List<String> = List(rows[0].length) { c -> rows.map { it[c] }.joinToString("") }
     /** The payload of a sampled matrix in any of four rotations, or null when it is not a code. */
     fun validate(matrix: List<String>): String? {
         if (matrix.isEmpty() || matrix[0].isEmpty() || matrix.any { it.length != matrix[0].length || it.any { c -> c !in "01O" } } || matrix.sumOf { row -> row.count { it == 'O' } } != 1) return null

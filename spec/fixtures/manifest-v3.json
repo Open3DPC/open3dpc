@@ -1,0 +1,82 @@
+[
+ {
+  "file": "two-sided-number-9999-4x6.pgm",
+  "payload": "10011100001111",
+  "h": 4,
+  "w": 6,
+  "twoSided": true,
+  "mirrored": false
+ },
+ {
+  "file": "two-sided-number-9999-4x6-behind.pgm",
+  "payload": "10011100001111",
+  "h": 4,
+  "w": 6,
+  "twoSided": true,
+  "mirrored": true
+ },
+ {
+  "file": "two-sided-number-9999-6x4.pgm",
+  "payload": "10011100001111",
+  "h": 6,
+  "w": 4,
+  "twoSided": true,
+  "mirrored": false
+ },
+ {
+  "file": "two-sided-number-9999-6x4-behind.pgm",
+  "payload": "10011100001111",
+  "h": 6,
+  "w": 4,
+  "twoSided": true,
+  "mirrored": true
+ },
+ {
+  "file": "two-sided-bits9-3x5.pgm",
+  "payload": "010011011",
+  "h": 3,
+  "w": 5,
+  "twoSided": true,
+  "mirrored": false
+ },
+ {
+  "file": "two-sided-bits9-3x5-behind.pgm",
+  "payload": "010011011",
+  "h": 3,
+  "w": 5,
+  "twoSided": true,
+  "mirrored": true
+ },
+ {
+  "file": "two-sided-bits9-2x7.pgm",
+  "payload": "101100111",
+  "h": 2,
+  "w": 7,
+  "twoSided": true,
+  "mirrored": false
+ },
+ {
+  "file": "two-sided-bits9-2x7-behind.pgm",
+  "payload": "101100111",
+  "h": 2,
+  "w": 7,
+  "twoSided": true,
+  "mirrored": true
+ },
+ {
+  "file": "two-sided-bits38-10x5.pgm",
+  "payload": "10110011100011110000101100111000111100",
+  "h": 10,
+  "w": 5,
+  "twoSided": true,
+  "mirrored": false
+ },
+ {
+  "file": "two-sided-bits38-10x5-behind.pgm",
+  "payload": "10110011100011110000101100111000111100",
+  "h": 10,
+  "w": 5,
+  "twoSided": true,
+  "mirrored": true
+ }
+]

@@ -37,6 +37,32 @@ final class FormatTests: XCTestCase {
         }
     }
 
+    /// Every matrix of vectors/v3.json, from the front and from behind in four turns, and those a reader must refuse.
+    func testEveryTwoSidedObservationReads() throws {
+        let v3 = try XCTUnwrap(Repository.json("spec/vectors/v3.json") as? [String: Any])
+        let frames: [String: FrameKind] = ["sides": .thickSides, "ends": .thickEnds]
+        func validate(_ item: [String: Any]) throws -> Result<Open3DPC.Validated, Open3DPC.ValidationError> {
+            Open3DPC.validate(try XCTUnwrap(Open3DPC.Matrix(textRows: item["rows"] as! [String])), frame: (item["thick"] as? String).flatMap { frames[$0] } ?? .thin)
+        }
+        let observations = try XCTUnwrap(v3["observations"] as? [[String: Any]])
+        XCTAssertGreaterThan(observations.count, 160)
+        for item in observations {
+            let id = item["id"] as! String
+            let code = try validate(item).get()
+            XCTAssertEqual(code.payloadBitString, item["payload"] as? String, id)
+            XCTAssertEqual(code.geometry, .init(height: item["h"] as! Int, width: item["w"] as! Int), id)
+            XCTAssertEqual(code.isTwoSided, item["twoSided"] as? Bool, id)
+            XCTAssertEqual(code.isMirrored, item["mirrored"] as? Bool, id)
+        }
+        let errors: [String: Open3DPC.ValidationError] = [
+            "invalid_geometry": .invalidGeometry, "invalid_orientation": .invalidOrientation,
+            "crc_mismatch": .crcMismatch, "empty_data_region": .emptyDataRegion,
+        ]
+        for item in try XCTUnwrap(v3["rejected"] as? [[String: Any]]) {
+            XCTAssertEqual(try validate(item), .failure(try XCTUnwrap(errors[item["reason"] as! String])), item["id"] as! String)
+        }
+    }
+
     func testAnySingleFlippedCellIsRejected() throws {
         for v in try vectors() {
             let rows = try matrix(v).rows

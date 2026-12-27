@@ -2,10 +2,10 @@
 
 import Foundation
 
-/// Physical Open3D Print Code v2 validation, intentionally independent from camera and UI code.
+/// Physical Open3D Print Code v2 and v3 validation, intentionally independent from camera and UI code.
 /// A camera/frame decoder supplies a sampled matrix; this type owns geometry, traversal, rotation,
 /// CRC validation and terminator recovery, and hands the application layer exactly two things: the
-/// payload bits and their count (spec/v2.md §9).
+/// payload bits and their count (spec/v2.md §9, spec/v3.md §9).
 public enum Open3DPC {
     public struct Geometry: Hashable, Sendable {
         public let height: Int
@@ -25,6 +25,10 @@ public enum Open3DPC {
         public var isValid: Bool {
             height > 0 && width > 0 && payloadCapacity >= 2 * crcWidth
         }
+
+        /// Whether the geometry can have the two-sided frame of v3 (spec/v3.md §4): at least two rows and
+        /// three columns.
+        public var isValidTwoSided: Bool { isValid && height >= 2 && width >= 3 }
 
         /// CRC width derives from height, so validity is orientation-dependent by construction:
         /// `3 × 5` is valid where `5 × 3` is not. A scanner that measures a lattice from the image
@@ -86,6 +90,11 @@ public enum Open3DPC {
             })
         }
 
+        /// Rows become columns: what a mirror image of a code needs once its feature is at `[0,0]`.
+        func transposed() -> Matrix {
+            Matrix(rows: (0..<width).map { column in rows.map { $0[column] } })
+        }
+
         /// Rotate only in 90-degree increments until the unique orientation feature is `[0,0]`.
         ///
         /// A single-row code is the one shape where two quarter turns both put the feature at
@@ -119,6 +128,10 @@ public enum Open3DPC {
         public let geometry: Geometry
         public let payload: [Bool]
         public let crcBits: [Bool]
+        /// Whether the code has the two-sided frame of v3.
+        public internal(set) var isTwoSided = false
+        /// Whether a two-sided code was seen from behind; the payload is the right one.
+        public internal(set) var isMirrored = false
 
         public var payloadLength: Int { payload.count }
         public var payloadBitString: String { Self.string(from: payload) }
@@ -142,9 +155,37 @@ public enum Open3DPC {
     public static func validate(_ observed: Matrix) -> Result<Validated, ValidationError> {
         guard let matrix = observed.normalized() else { return .failure(.invalidOrientation) }
         let geometry = matrix.geometry
-        guard geometry.isValid, let polynomial = geometry.fullPolynomial else {
-            return .failure(.invalidGeometry)
+        guard geometry.isValid else { return .failure(.invalidGeometry) }
+        return validate(upright: matrix)
+    }
+
+    /// `frame` is the frame as observed. With the orientation feature top left, a two-sided code has its thick
+    /// sides left and right, and its mirror image has them at the ends (spec/v3.md §9). The feature is on the
+    /// diagonal, so the transpose undoes the mirror.
+    static func validate(_ observed: Matrix, frame: FrameKind) -> Result<Validated, ValidationError> {
+        guard frame != .thin else { return validate(observed) }
+        guard observed.rows.joined().filter({ $0 == .orientation }).count == 1 else { return .failure(.invalidOrientation) }
+        var matrix = observed
+        var mirrored = frame == .thickEnds
+        while matrix.rows[0][0] != .orientation {
+            matrix = matrix.rotatedClockwise()
+            mirrored.toggle()
+            // Four turns bring the matrix back, so a feature that is on no corner is on none after them.
+            if matrix == observed { return .failure(.invalidOrientation) }
         }
+        if mirrored { matrix = matrix.transposed() }
+        guard matrix.geometry.isValidTwoSided else { return .failure(.invalidGeometry) }
+        return validate(upright: matrix).map {
+            var code = $0
+            code.isTwoSided = true
+            code.isMirrored = mirrored
+            return code
+        }
+    }
+
+    private static func validate(upright matrix: Matrix) -> Result<Validated, ValidationError> {
+        let geometry = matrix.geometry
+        guard let polynomial = geometry.fullPolynomial else { return .failure(.invalidGeometry) }
 
         var dataBits: [Bool] = []
         var crcBits: [Bool] = []

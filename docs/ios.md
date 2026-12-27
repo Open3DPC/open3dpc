@@ -61,6 +61,11 @@ What has to be right:
 (`.init(height:width:)`, rows by columns). Both default to any; set them to the codes you print
 ([why](../README.md#the-contract-the-length-and-the-shape-you-print)).
 
+A code with the two-sided frame of [v3](../spec/v3.md) reads from the front and from behind; the reading says
+which in `isTwoSided` and `isMirrored`, and the value is the right one either way. `requireTwoSided: true` in
+the options accepts only such codes: set it when people can see your codes from behind, since the mirror image
+of an ordinary code now and then passes for another code.
+
 `regionOfInterest` and `corners` are normalised with the origin at the **lower left**, as in Vision.
 From a preview layer:
 

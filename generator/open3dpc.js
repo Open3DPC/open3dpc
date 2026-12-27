@@ -1,4 +1,4 @@
-// Open3DPC v2 in the browser and in Node: encoding, SVG, PNG and STL. No dependencies.
+// Open3DPC v2 and v3 in the browser and in Node: encoding, SVG, PNG and STL. No dependencies.
 // Copyright 2026 Roman Simonov. Licensed under the Apache License, Version 2.0.
 
 export const DEFAULT_MODULE_MM = 1.6;
@@ -19,10 +19,12 @@ export const dataRegionLength = (h, w) => h * w - crcWidth(h) - 1;
 export const payloadCapacity = (h, w) => dataRegionLength(h, w) - 1;
 export const isValidGeometry = (h, w) =>
   Number.isInteger(h) && Number.isInteger(w) && h >= 1 && w >= 1 && payloadCapacity(h, w) >= 2 * crcWidth(h);
-export const physicalSize = (h, w, module = DEFAULT_MODULE_MM) => ({
-  width: (w + 2) * module, height: (h + 2) * module,
-  quietWidth: (w + 3) * module, quietHeight: (h + 3) * module,
-});
+/** v3.md §4: a two-sided code has two rows at least, or its mirror image is itself turned over, and three columns. */
+export const isValidTwoSidedGeometry = (h, w) => isValidGeometry(h, w) && h >= 2 && w >= 3;
+export const physicalSize = (h, w, module = DEFAULT_MODULE_MM, { twoSided = false } = {}) => {
+  const across = twoSided ? w + 3 : w + 2;
+  return { width: across * module, height: (h + 2) * module, quietWidth: (across + 1) * module, quietHeight: (h + 3) * module };
+};
 
 /** Geometries that hold `bits` payload bits with at most `maximumCapacity` capacity. */
 export function candidates(bits, { minimumCapacity = bits, maximumCapacity = Math.floor(bits * 6 / 5),
@@ -77,10 +79,15 @@ export function payloadFromDataRegion(dataRegion) {
   return dataRegion.slice(0, at);
 }
 
-/** Builds a code. `rows` uses O for the orientation feature, as the vectors do. */
-export function encode(payload, h, w) {
+/**
+ * Builds a code. `rows` uses O for the orientation feature, as the vectors do. `twoSided` draws the left
+ * and right sides of the frame twice as thick (v3.md): the cells are the same, and a reader can tell the
+ * code from its mirror image.
+ */
+export function encode(payload, h, w, { twoSided = false } = {}) {
   assertBits(payload, true);
-  if (!isValidGeometry(h, w)) throw new RangeError(`${h} × ${w} is not a valid Open3DPC v2 geometry.`);
+  if (!isValidGeometry(h, w)) throw new RangeError(`${h} × ${w} is not a valid Open3DPC geometry.`);
+  if (twoSided && !isValidTwoSidedGeometry(h, w)) throw new RangeError(`A two-sided code needs at least 2 rows and 3 columns, not ${h} × ${w}.`);
   const capacity = payloadCapacity(h, w);
   if (payload.length > capacity) throw new RangeError(`Payload has ${payload.length} bits; ${h} × ${w} holds ${capacity}.`);
   const padding = '0'.repeat(capacity - payload.length);
@@ -100,22 +107,36 @@ export function encode(payload, h, w) {
     }
     cells.push(row);
   }
-  return { h, w, payload, padding, dataRegion, crc: check, encodedBits: dataRegion + check, cells,
+  return { h, w, twoSided, payload, padding, dataRegion, crc: check, encodedBits: dataRegion + check, cells,
     rows: cells.map((row) => row.map((cell) => cell.bit ?? 'O').join('')) };
 }
 
 const rotate = (rows) => Array.from({ length: rows[0].length }, (_, c) => rows.map((row) => row[c]).reverse().join(''));
 
-/** The physical half of a scanner: a sampled matrix in any of four rotations, or a reason. */
-export function decode(observed) {
+const transpose = (rows) => Array.from({ length: rows[0].length }, (_, c) => rows.map((row) => row[c]).join(''));
+
+/**
+ * The physical half of a scanner: a sampled matrix in any of four rotations, or a reason. `thick` names
+ * the thick sides of the frame as observed: null for a v2 frame, 'sides' for left and right, 'ends' for
+ * top and bottom. A two-sided code seen from behind is turned back and reported as `mirrored`.
+ */
+export function decode(observed, thick = null) {
+  if (thick !== null && thick !== 'sides' && thick !== 'ends') throw new TypeError('thick is null, sides or ends.');
   let rows = observed;
   let sawOrigin = false;
-  for (let turn = 0; turn < 4; turn++, rows = rotate(rows)) {
+  let ends = thick === 'ends';
+  for (let turn = 0; turn < 4; turn++, rows = rotate(rows), ends = !ends) {
     if (rows.join('').split('O').length !== 2) return { error: 'invalid_orientation' };
     if (rows[0][0] !== 'O') continue;
     sawOrigin = true;
+    // With the feature top left, a two-sided code has its thick sides left and right; its mirror image,
+    // top and bottom. The feature is symmetric about its diagonal, so the reflection that undoes the mirror
+    // is the transpose.
+    const mirrored = thick !== null && ends;
+    if (mirrored) rows = transpose(rows);
     const h = rows.length;
     const w = rows[0].length;
+    if (thick !== null && !isValidTwoSidedGeometry(h, w)) return { error: 'invalid_geometry' };
     if (!isValidGeometry(h, w)) continue;
     const width = crcWidth(h);
     let data = '';
@@ -126,9 +147,18 @@ export function decode(observed) {
     }
     if (crc(data, h) !== check) return { error: 'crc_mismatch' };
     if (!data.includes('1')) return { error: 'empty_data_region' };
-    return { h, w, payload: payloadFromDataRegion(data) };
+    return { h, w, payload: payloadFromDataRegion(data), twoSided: thick !== null, mirrored };
   }
   return { error: sawOrigin ? 'invalid_geometry' : 'invalid_orientation' };
+}
+
+/**
+ * What a reader takes from an ordinary code seen from behind: a payload when the mirror image passes the
+ * checksum by chance, null when it is refused. A two-sided code reads as itself.
+ */
+export function mirrorPayload(code) {
+  const seen = decode(code.rows.map((row) => [...row].reverse().join('')), code.twoSided ? 'sides' : null);
+  return seen.error ? null : seen.payload;
 }
 
 // ---------------------------------------------------------------- drawing, v2.md §3 and §7–8
@@ -136,12 +166,14 @@ export function decode(observed) {
 /** The half-module grid: every normative edge falls on it exactly. 1 is dark. */
 export function darkGrid(code) {
   const rows = 2 * code.h + 4;
-  const columns = 2 * code.w + 4;
+  // v3.md §3: a two-sided frame is one half-module thicker at the left and at the right; all inside it moves by one.
+  const extra = code.twoSided ? 1 : 0;
+  const columns = 2 * code.w + 4 + 2 * extra;
   const grid = Array.from({ length: rows }, (_, r) => Array.from({ length: columns },
-    (_, c) => (r === 0 || c === 0 || r === rows - 1 || c === columns - 1 ? 1 : 0)));
+    (_, c) => (r === 0 || c <= extra || r === rows - 1 || c >= columns - 1 - extra ? 1 : 0)));
   const square = (top, left) => { for (let r = top; r < top + 2; r++) for (let c = left; c < left + 2; c++) grid[r][c] = 1; };
-  square(1, 1);
-  code.cells.forEach((row, r) => row.forEach((cell, c) => { if (cell.bit === '1') square(2 * (r + 1), 2 * (c + 1)); }));
+  square(1, 1 + extra);
+  code.cells.forEach((row, r) => row.forEach((cell, c) => { if (cell.bit === '1') square(2 * (r + 1), 2 * (c + 1) + extra); }));
   return grid;
 }
 
@@ -157,13 +189,14 @@ export const DEBUG_COLOURS = Object.freeze({
  * without it the image is the code alone, as §8 defines it.
  */
 export function svg(code, { module = DEFAULT_MODULE_MM, debug = false, quietZone = false } = {}) {
-  const { width, height } = physicalSize(code.h, code.w, module);
+  const { width, height } = physicalSize(code.h, code.w, module, code);
   const frame = module / 2;
-  const shapes = [svgRect(0, 0, width, height, '#111111'), svgRect(frame, frame, width - 2 * frame, height - 2 * frame, '#ffffff')];
+  const side = code.twoSided ? module : frame;
+  const shapes = [svgRect(0, 0, width, height, '#111111'), svgRect(side, frame, width - 2 * side, height - 2 * frame, '#ffffff')];
   code.cells.forEach((row, r) => row.forEach((cell, c) => {
-    if (cell.kind === 'orientation') { shapes.push(svgRect(frame, frame, module, module, '#111111')); return; }
+    if (cell.kind === 'orientation') { shapes.push(svgRect(side, frame, module, module, '#111111')); return; }
     if (cell.bit !== '1' && !debug) return;
-    const x = (c + 1) * module;
+    const x = side + frame + c * module;
     const y = (r + 1) * module;
     shapes.push(svgRect(x, y, module, module, debug ? DEBUG_COLOURS[cell.kind][cell.bit] : '#111111'));
     if (!debug) return;
@@ -244,7 +277,7 @@ export function stl(code, { module = DEFAULT_MODULE_MM, materialHeight = DEFAULT
       });
     }
   }
-  return packStl(triangles, 'open3dpc-v2 dark material');
+  return packStl(triangles, `open3dpc-v${code.twoSided ? 3 : 2} dark material`);
 }
 
 /**
@@ -277,7 +310,7 @@ export function backingStl(code, { module = DEFAULT_MODULE_MM, materialHeight = 
       north: wall(r - 1, c), south: wall(r + 1, c), west: wall(r, c - 1), east: wall(r, c + 1),
     });
   }));
-  return packStl(triangles, 'open3dpc-v2 backing');
+  return packStl(triangles, `open3dpc-v${code.twoSided ? 3 : 2} backing`);
 }
 
 function positive(value, name) {

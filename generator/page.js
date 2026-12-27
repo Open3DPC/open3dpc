@@ -13,11 +13,13 @@ let shownMode = 'integer';
 const MAX_BITS = 256;
 /** With no length typed, a number takes the bits it needs, and never fewer than this. */
 const AUTO_BITS = 14;
-const FIELDS = ['mode', 'value', 'bits', 'nozzle', 'passes', 'module', 'height', 'plate', 'maxWidth', 'maxHeight', 'minCrc'];
+const FIELDS = ['format', 'mode', 'value', 'bits', 'nozzle', 'passes', 'module', 'height', 'plate', 'maxWidth', 'maxHeight', 'minCrc'];
 
 function restore() {
   const saved = new URLSearchParams(location.hash.slice(1));
   for (const name of FIELDS) if (saved.has(name)) form.elements[name].value = saved.get(name);
+  // A link from before V3, or a broken one, means V2.
+  if (!['v2', 'v3'].includes(saved.get('format'))) form.elements.format.value = 'v2';
   const h = Number(saved.get('h'));
   const w = Number(saved.get('w'));
   if (o.isValidGeometry(h, w)) selected = { h, w };
@@ -51,22 +53,24 @@ function read() {
   const passes = Number(form.elements.passes.value);
   const module = number('module', 'Module', true) ?? 2 * passes * nozzle;
   const materialHeight = number('height', 'Code height', true) ?? 1.5 * nozzle;
-  return { payload, nozzle, passes, module, materialHeight, plate: number('plate', 'Plate'),
+  return { payload, twoSided: form.elements.format.value === 'v3', nozzle, passes, module, materialHeight, plate: number('plate', 'Plate'),
     maxWidth: number('maxWidth', 'Max width', true), maxHeight: number('maxHeight', 'Max height', true),
     minCrc: Number(form.elements.minCrc.value) };
 }
 
-function shapesFor({ payload, module, maxWidth, maxHeight, minCrc }) {
+function shapesFor({ payload, twoSided, module, maxWidth, maxHeight, minCrc }) {
   const n = payload.length;
   const base = Math.max(Math.floor(n * 1.2), n + 4 + 2 * minCrc);
   const limit = n <= o.payloadCapacity(o.COMPACT_MAX, o.COMPACT_MAX) && !larger ? o.COMPACT_MAX : null;
-  const bound = (mmLimit) => (mmLimit === null ? limit : Math.min(limit ?? Infinity, Math.floor(mmLimit / module + 1e-9) - 3));
-  const rows = bound(maxHeight);
-  const columns = bound(maxWidth);
+  // What the frame and the quiet zone take, in modules.
+  const around = twoSided ? 4 : 3;
+  const bound = (mmLimit, taken) => (mmLimit === null ? limit : Math.min(limit ?? Infinity, Math.floor(mmLimit / module + 1e-9) - taken));
+  const rows = bound(maxHeight, 3);
+  const columns = bound(maxWidth, around);
   if ((rows !== null && rows < 1) || (columns !== null && columns < 1)) return [];
   return o.candidates(n, { maximumCapacity: larger ? base * 2 + 8 : base, maximumRows: rows, maximumColumns: columns })
-    .filter(({ h }) => o.crcWidth(h) >= minCrc)
-    .sort((a, b) => (a.h + 3) * (a.w + 3) - (b.h + 3) * (b.w + 3) || b.h - a.h)
+    .filter(({ h, w }) => o.crcWidth(h) >= minCrc && (!twoSided || o.isValidTwoSidedGeometry(h, w)))
+    .sort((a, b) => (a.h + 3) * (a.w + around) - (b.h + 3) * (b.w + around) || b.h - a.h)
     .slice(0, 80);
 }
 
@@ -79,7 +83,24 @@ function capacity(n, { h, w }) {
 /** Valid patterns over possible patterns: 2^payload values of this length among 2^(data region + CRC). */
 const randomPass = (n, { h, w }) => 2 ** (n - (h * w - 1));
 
+/** What a scanner makes of the code from behind. */
+function fromBehind(code) {
+  if (code.twoSided) return 'the same payload';
+  const other = o.mirrorPayload(code);
+  return other === null ? 'not read' : `another payload: ${other || 'empty'}`;
+}
+
+/** Turns the picture over, as if the code were seen from behind; the files stay the front. */
+function flip(on) {
+  $('flip').checked = on;
+  $('preview').classList.toggle('flipped', on);
+  $('side').textContent = on ? 'From behind, as in a mirror' : 'Front';
+}
+
 function render() {
+  const v3 = form.elements.format.value === 'v3';
+  $('v2Hint').hidden = v3;
+  $('v3Hint').hidden = !v3;
   let settings;
   let shapes;
   try {
@@ -96,8 +117,8 @@ function render() {
   }
   const geometry = shapes.find((s) => s.h === selected.h && s.w === selected.w) ?? shapes[0];
   selected = geometry;
-  const { payload, module, materialHeight, plate, nozzle, passes } = settings;
-  const code = o.encode(payload, geometry.h, geometry.w);
+  const { payload, twoSided, module, materialHeight, plate, nozzle, passes } = settings;
+  const code = o.encode(payload, geometry.h, geometry.w, { twoSided });
   current = { code, module, materialHeight, plate };
   for (const id of ['stl', 'backing', 'svg', 'png']) $(id).disabled = false;
 
@@ -106,7 +127,7 @@ function render() {
   $('printHint').textContent = `Thinnest line M/2 = ${mm(module / 2)} mm, ${mm(printed)} passes. Module M = ${mm(module)} mm, code height ${mm(materialHeight)} mm.`
     + (printed + 1e-9 < passes ? ` Below the ${passes} passes you asked for: raise M to ${mm(2 * passes * nozzle)} mm.` : '');
 
-  const size = o.physicalSize(geometry.h, geometry.w, module);
+  const size = o.physicalSize(geometry.h, geometry.w, module, { twoSided });
   $('preview').innerHTML = o.svg(code, { module, debug: $('debug').checked, quietZone: $('showQuiet').checked });
   $('legend').hidden = !$('debug').checked;
   $('dims').replaceChildren(`${mm(size.width)} × ${mm(size.height)} mm`, Object.assign(document.createElement('small'), { textContent: `${mm(size.quietWidth)} × ${mm(size.quietHeight)} mm with the quiet zone` }));
@@ -114,16 +135,17 @@ function render() {
     ['Shape', `${geometry.h} rows × ${geometry.w} columns`],
     ['Payload / terminator / padding', `${payload.length} / 1 / ${code.padding.length} bits`],
     ['Checksum', `CRC-${code.crc.length} 0x${o.FULL_POLYNOMIALS[code.crc.length].toString(16).toUpperCase()}`],
+    ['From behind or in a mirror', fromBehind(code)],
     ['Encoded', `${code.dataRegion} ${code.crc}`],
   ];
   $('facts').replaceChildren(...facts.flatMap(([term, text]) => [Object.assign(document.createElement('dt'), { textContent: term }), Object.assign(document.createElement('dd'), { textContent: text })]));
 
   $('shapes').replaceChildren(...shapes.map((shape) => {
-    const s = o.physicalSize(shape.h, shape.w, module);
+    const s = o.physicalSize(shape.h, shape.w, module, { twoSided });
     const label = document.createElement('label');
     const input = Object.assign(document.createElement('input'), { type: 'radio', name: 'shape', value: `${shape.h}x${shape.w}`, checked: shape === geometry });
     const card = document.createElement('span');
-    card.innerHTML = o.svg(o.encode(payload, shape.h, shape.w), { module, quietZone: true });
+    card.innerHTML = o.svg(o.encode(payload, shape.h, shape.w, { twoSided }), { module, quietZone: true });
     card.append(Object.assign(document.createElement('b'), { textContent: `${shape.h} × ${shape.w}` }),
       Object.assign(document.createElement('span'), { textContent: `${mm(s.quietWidth)} × ${mm(s.quietHeight)}\u00a0mm`, style: 'all:unset' }),
       Object.assign(document.createElement('span'), { textContent: capacity(payload.length, shape), style: 'all:unset' }),
@@ -137,7 +159,7 @@ function render() {
 
 function save(data, type, extension, suffix = '') {
   const url = URL.createObjectURL(new Blob([data], { type }));
-  const link = Object.assign(document.createElement('a'), { href: url, download: `open3dpc-${current.code.h}x${current.code.w}${suffix}.${extension}` });
+  const link = Object.assign(document.createElement('a'), { href: url, download: `open3dpc-${current.code.h}x${current.code.w}${current.code.twoSided ? '-v3' : ''}${suffix}.${extension}` });
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
@@ -156,6 +178,7 @@ $('png').addEventListener('click', () => {
 });
 $('more').addEventListener('click', () => { larger = !larger; render(); });
 for (const id of ['debug', 'showQuiet']) $(id).addEventListener('change', render);
+$('flip').addEventListener('change', () => flip($('flip').checked));
 form.addEventListener('submit', (event) => event.preventDefault());
 form.addEventListener('input', (event) => {
   if (event.target.name === 'shape') {
@@ -166,6 +189,8 @@ form.addEventListener('input', (event) => {
     $('shapes').querySelector(`[value="${focus}"]`)?.focus();
     return;
   }
+  // V3 opens from behind: the side that sets it apart, ready to scan.
+  if (event.target.name === 'format') flip(event.target.value === 'v3');
   if (event.target.name === 'mode') convert(event.target.value);
   labels();
   render();
@@ -235,8 +260,9 @@ $('lengthClear').addEventListener('click', () => {
   labels();
   render();
 });
-window.addEventListener('hashchange', () => { restore(); shownMode = form.elements.mode.value; labels(); render(); });
+window.addEventListener('hashchange', () => { restore(); flip(form.elements.format.value === 'v3'); shownMode = form.elements.mode.value; labels(); render(); });
 restore();
+flip(form.elements.format.value === 'v3');
 shownMode = form.elements.mode.value;
 labels();
 render();

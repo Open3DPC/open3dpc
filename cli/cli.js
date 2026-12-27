@@ -9,7 +9,7 @@ import { parseArgs } from 'node:util';
 import sharp from 'sharp';
 import {
   COMPACT_MAX, DEFAULT_MATERIAL_HEIGHT_MM, DEFAULT_MODULE_MM, backingStl, bitsFromInteger, candidates, crcWidth,
-  encode, payloadCapacity, physicalSize, raster, stl, svg,
+  encode, isValidTwoSidedGeometry, payloadCapacity, physicalSize, raster, stl, svg,
 } from 'open3dpc';
 import { Frame, Open3DPCReader } from 'open3dpc/reader';
 
@@ -19,12 +19,14 @@ const HELP = `open3dpc: read Open3DPC codes from photos, make codes to print.
       --json            one JSON document instead of lines
       --bits 14,16      accept only these payload lengths
       --shape 4x6,6x4   accept only these shapes (rows x columns)
+      --v3              accept only V3 codes: mirror-resistant, read right from behind too
       --why             for a photo without a code, how far the best candidate got
 
   open3dpc make <number>                files to print a code that holds a number
   open3dpc make --bits 0110...          the same for bits written out
       --length 14       write the number in exactly this many bits (as your reader expects)
       --shape 4x6       rows x columns; default: the smallest shape that fits
+      --v3              mirror-resistant: reads the same from behind and in a mirror; one module wider
       --nozzle 0.4      nozzle, mm (default 0.4)
       --passes 2        nozzle passes in the thinnest line (default 2); module = nozzle x passes x 2
       --module 1.6      module, mm: overrides nozzle and passes
@@ -34,7 +36,7 @@ const HELP = `open3dpc: read Open3DPC codes from photos, make codes to print.
       --quiet-zone      SVG and PNG with the light margin around the code
       --out <folder>    where to write (default: here)
 
-  open3dpc shapes <number> | --bits ...   the shapes that hold this payload, smallest first
+  open3dpc shapes <number> | --bits ... [--v3]   the shapes that hold this payload, smallest first
 
 Exit status: 0 when every photo has a code, 1 when some have none, 2 on a usage or file error.
 More: https://open3dpc.org`;
@@ -88,12 +90,13 @@ function printVersion() {
 
 async function scan(argv) {
   const { values, positionals } = parse(argv, {
-    json: { type: 'boolean' }, bits: { type: 'string' }, shape: { type: 'string' }, why: { type: 'boolean' },
+    json: { type: 'boolean' }, bits: { type: 'string' }, shape: { type: 'string' }, v3: { type: 'boolean' }, why: { type: 'boolean' },
   });
   if (!positionals.length) throw new Usage('Name a photo or a folder: open3dpc scan photo.jpg');
   const options = {
     payloadLengths: values.bits ? list(values.bits, (s) => whole(s, '--bits')) : null,
     geometries: values.shape ? list(values.shape, shapeOf) : null,
+    requireTwoSided: Boolean(values.v3),
   };
   const files = positionals.flatMap(photosIn);
   if (!files.length) throw new Usage('No photos there (.jpg, .png, .heic and the like).');
@@ -137,8 +140,8 @@ async function readPhoto(file, options, why) {
       const back = fullWidth / info.width;
       const codes = new Open3DPCReader(options).read(frame);
       if (codes.length) {
-        return { file, codes: codes.map(({ bits, value, rows, columns, corners }) => ({
-          value: value === null ? null : String(value), bits, shape: `${rows}x${columns}`,
+        return { file, codes: codes.map(({ bits, value, rows, columns, corners, twoSided, mirrored }) => ({
+          value: value === null ? null : String(value), bits, shape: `${rows}x${columns}`, twoSided, mirrored,
           corners: corners.map(({ x, y }) => [Math.round(x * back), Math.round(y * back)]),
         })) };
       }
@@ -187,13 +190,13 @@ function line({ file, codes, error, why }) {
   const name = printable(shown(file));
   if (error) return `${name}\terror: ${printable(error)}`;
   if (!codes.length) return `${name}\tno code${why ? ` (${why})` : ''}`;
-  return codes.map((c) => `${name}\t${c.shape}\t${c.value ?? '(empty)'}\t${c.bits}`).join('\n');
+  return codes.map((c) => `${name}\t${c.shape}\t${c.value ?? '(empty)'}\t${c.bits}${c.twoSided ? `\tV3${c.mirrored ? ', from behind' : ''}` : ''}`).join('\n');
 }
 
 // ---------------------------------------------------------------- make
 
 const MAKE_OPTIONS = {
-  bits: { type: 'string' }, length: { type: 'string' }, shape: { type: 'string' },
+  bits: { type: 'string' }, length: { type: 'string' }, shape: { type: 'string' }, v3: { type: 'boolean' },
   nozzle: { type: 'string' }, passes: { type: 'string' }, module: { type: 'string' }, height: { type: 'string' }, plate: { type: 'string' },
   stl: { type: 'boolean' }, backing: { type: 'boolean' }, svg: { type: 'boolean' }, png: { type: 'boolean' },
   'quiet-zone': { type: 'boolean' }, out: { type: 'string' },
@@ -214,23 +217,26 @@ function payloadOf(values, positionals) {
 }
 
 /** As the make page orders them: least area with the quiet zone, then more rows. */
-function shapesFor(payload, minCrc = 0) {
+function shapesFor(payload, twoSided) {
   const n = payload.length;
+  const area = ({ h, w }) => { const size = physicalSize(h, w, 1, { twoSided }); return size.quietWidth * size.quietHeight; };
   const limit = n <= payloadCapacity(COMPACT_MAX, COMPACT_MAX) ? COMPACT_MAX : null;
-  return candidates(n, { maximumCapacity: Math.max(Math.floor(n * 1.2), n + 4 + 2 * minCrc), maximumRows: limit, maximumColumns: limit })
-    .filter(({ h }) => crcWidth(h) >= minCrc)
-    .sort((a, b) => (a.h + 3) * (a.w + 3) - (b.h + 3) * (b.w + 3) || b.h - a.h);
+  return candidates(n, { maximumCapacity: Math.max(Math.floor(n * 1.2), n + 4), maximumRows: limit, maximumColumns: limit })
+    .filter(({ h, w }) => !twoSided || isValidTwoSidedGeometry(h, w))
+    .sort((a, b) => area(a) - area(b) || b.h - a.h);
 }
 
 function make(argv) {
   const { values, positionals } = parse(argv, MAKE_OPTIONS);
   const { payload, label } = payloadOf(values, positionals);
   const shape = values.shape ? shapeOf(values.shape) : null;
-  const fitting = shapesFor(payload)[0] ?? candidates(payload.length, { maximumCapacity: payload.length * 4 + 24 })[0];
+  const twoSided = Boolean(values.v3);
+  const fitting = shapesFor(payload, twoSided)[0] ?? candidates(payload.length, { maximumCapacity: payload.length * 4 + 24 }).find(({ h, w }) => !twoSided || isValidTwoSidedGeometry(h, w));
   if (!shape && !fitting) throw new Usage('No shape holds this payload; name one with --shape.');
   const [h, w] = shape ?? [fitting.h, fitting.w];
+  if (twoSided && !isValidTwoSidedGeometry(h, w)) throw new Usage(`${h}x${w} cannot be a V3 code: that takes two rows and three columns at least.`);
   let code;
-  try { code = encode(payload, h, w); } catch (error) { throw new Usage(`${h}x${w}: ${error.message} It holds ${Math.max(payloadCapacity(h, w), 0)} bits; the payload is ${payload.length}.`); }
+  try { code = encode(payload, h, w, { twoSided }); } catch (error) { throw new Usage(`${h}x${w}: ${error.message} It holds ${Math.max(payloadCapacity(h, w), 0)} bits; the payload is ${payload.length}.`); }
 
   const nozzle = values.nozzle === undefined ? 0.4 : positive(values.nozzle, '--nozzle');
   const passes = values.passes === undefined ? 2 : whole(values.passes, '--passes');
@@ -243,15 +249,15 @@ function make(argv) {
 
   const folder = resolve(values.out ?? '.');
   mkdirSync(folder, { recursive: true });
-  const stem = join(folder, `open3dpc-${label.length > 24 ? `${payload.length}bits` : label}-${h}x${w}`);
+  const stem = join(folder, `open3dpc-${label.length > 24 ? `${payload.length}bits` : label}-${h}x${w}${twoSided ? '-v3' : ''}`);
   const files = {
     stl: () => [`${stem}.stl`, stl(code, { module, materialHeight })],
     backing: () => [`${stem}-backing.stl`, backingStl(code, { module, materialHeight, plate })],
     svg: () => [`${stem}.svg`, svg(code, { module, quietZone })],
     png: () => [`${stem}.png`, pngOf(code, quietZone)],
   };
-  const size = physicalSize(h, w, module);
-  console.log(`${label} · ${payload.length} bits · ${h}x${w} · ${fmt(size.width)} x ${fmt(size.height)} mm, ${fmt(size.quietWidth)} x ${fmt(size.quietHeight)} mm with the quiet zone · module ${fmt(module)} mm`);
+  const size = physicalSize(h, w, module, { twoSided });
+  console.log(`${label} · ${payload.length} bits · ${h}x${w}${twoSided ? ' V3' : ''} · ${fmt(size.width)} x ${fmt(size.height)} mm, ${fmt(size.quietWidth)} x ${fmt(size.quietHeight)} mm with the quiet zone · module ${fmt(module)} mm`);
   return Promise.all(kinds.map(async (kind) => {
     const [path, data] = files[kind]();
     writeFileSync(path, await data);
@@ -268,11 +274,12 @@ function pngOf(code, quietZone) {
 }
 
 function shapes(argv) {
-  const { values, positionals } = parse(argv, { bits: { type: 'string' }, length: { type: 'string' } });
+  const { values, positionals } = parse(argv, { bits: { type: 'string' }, length: { type: 'string' }, v3: { type: 'boolean' } });
   const { payload, label } = payloadOf(values, positionals);
   console.log(`${label} · ${payload.length} bits`);
-  for (const { h, w } of shapesFor(payload).slice(0, 20)) {
-    const size = physicalSize(h, w);
+  const twoSided = Boolean(values.v3);
+  for (const { h, w } of shapesFor(payload, twoSided).slice(0, 20)) {
+    const size = physicalSize(h, w, DEFAULT_MODULE_MM, { twoSided });
     console.log(`${h}x${w}\tchecksum ${crcWidth(h)} bits\t${fmt(size.quietWidth)} x ${fmt(size.quietHeight)} mm at ${DEFAULT_MODULE_MM} mm`);
   }
   return 0;

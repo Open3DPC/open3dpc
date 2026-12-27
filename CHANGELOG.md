@@ -4,6 +4,10 @@ One version number for the npm packages `open3dpc` and `open3dpc-cli`, the Kotli
 
 ## Unreleased
 
+- **V3, a mirror-resistant code** ([spec/v3.md](spec/v3.md)). Its frame is two-sided: the left and right sides are twice as thick, so a reader knows whether it sees the code from the front or from behind, and reads the same payload from both. The code is one module wider; cells, checksum and everything else are as in V2, and V2 codes read as before. Readers up to 0.1.4 read V3 codes badly: update them before you print one.
+- All three readers read both versions. A reading says `twoSided` and `mirrored` (Swift: `isTwoSided`, `isMirrored`); the option `requireTwoSided` accepts V3 codes only.
+- The library: `encode(…, { twoSided: true })`, `isValidTwoSidedGeometry`, and `mirrorPayload`, what a reader takes from a code seen from behind.
+- The generator page has a V2 / V3 switch, and says what a scanner makes of the code from behind. Flip turns the picture over, to scan it from either side on the screen; V3 opens flipped. The command has `--v3`; the scan page says when a code was seen from behind.
 - The generator page makes payloads up to 256 bits, up from 99. The format and the library had no such limit; only the page did.
 - The generator page takes a payload as Decimal (formerly Number), Hex or Bits; switching keeps the payload.
 - The length is automatic until one is typed: 14 bits, or as many as the number needs; the field shows it, and ✕ clears a typed one.

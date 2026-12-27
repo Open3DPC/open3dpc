@@ -17,6 +17,10 @@ public struct Open3DPCReading: Equatable, Sendable {
     public let corners: [CGPoint]
     /// The same number for one code followed over consecutive frames.
     public let trackID: UInt64
+    /// Whether the code has the two-sided frame of v3.
+    public internal(set) var isTwoSided = false
+    /// Whether a two-sided code was seen from behind; the payload is the right one.
+    public internal(set) var isMirrored = false
 
     /// The payload as `0` and `1`.
     public var bits: String { String(payload.map { $0 ? "1" : "0" }) }
@@ -40,9 +44,13 @@ public final class Open3DPCReader {
         /// Shapes your application prints; `nil` accepts any valid one.
         public var geometries: Set<Open3DPC.Geometry>?
 
-        public init(payloadLengths: Set<Int>? = nil, geometries: Set<Open3DPC.Geometry>? = nil) {
+        /// Accept only codes with the two-sided frame of v3, whose mirror image is never misread.
+        public var requireTwoSided: Bool
+
+        public init(payloadLengths: Set<Int>? = nil, geometries: Set<Open3DPC.Geometry>? = nil, requireTwoSided: Bool = false) {
             self.payloadLengths = payloadLengths
             self.geometries = geometries
+            self.requireTwoSided = requireTwoSided
         }
     }
 
@@ -75,7 +83,7 @@ public final class Open3DPCReader {
             guard let code = observation.physical, accepts(code) else { return nil }
             return Open3DPCReading(
                 payload: code.payload, geometry: code.geometry, corners: observation.corners,
-                trackID: observation.result.candidateTrackID
+                trackID: observation.result.candidateTrackID, isTwoSided: code.isTwoSided, isMirrored: code.isMirrored
             )
         }
     }
@@ -100,6 +108,7 @@ public final class Open3DPCReader {
     private static func accepts(_ code: Open3DPC.Validated, _ options: Options) -> Bool {
         (options.payloadLengths?.contains(code.payloadLength) ?? true)
             && (options.geometries?.contains(code.geometry) ?? true)
+            && (!options.requireTwoSided || code.isTwoSided)
     }
 }
 

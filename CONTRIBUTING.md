@@ -7,11 +7,11 @@ Thank you for looking. The most useful things right now:
   measured](docs/concept.md#what-has-not-been-measured)).
 - **Reader failures.** A photo or a frame of a code that does not read, with its payload and shape.
 - **Other platforms.** A reader or a generator in another language that passes the
-  [vectors](spec/vectors/v2.json).
+  vectors, [v2](spec/vectors/v2.json) and [v3](spec/vectors/v3.json).
 
 ## Ground rules
 
-- **The specification comes first.** `spec/v2.md` and `spec/vectors/v2.json` are the source of truth.
+- **The specification comes first.** `spec/v2.md`, `spec/v3.md` and `spec/vectors` are the source of truth.
   A change to the physical format is a new version of the format; open an issue before writing code.
 - **The readers agree.** The Swift and Kotlin samplers are two copies of one algorithm, gate by gate.
   Change both, or say in the pull request why not.
@@ -31,7 +31,7 @@ Thank you for looking. The most useful things right now:
 
 The page: `cd generator && python3 -m http.server`, then open the address it prints.
 The pictures the readers are tested on come from the generator: `node generator/test/fixtures.js`
-rewrites `spec/fixtures`, `node docs/img/make.mjs` the drawings.
+rewrites `spec/fixtures`, `node generator/test/vectors-v3.js` the v3 vectors, `node docs/img/make.mjs` the drawings.
 
 ## Licence of contributions
 

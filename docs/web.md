@@ -23,6 +23,11 @@ accepts, as `[rows, columns]`, for example `{ payloadLengths: [14], geometries: 
 ignored. Fewer accepted codes means fewer false reads
 ([why](../README.md#the-contract-the-length-and-the-shape-you-print)).
 
+A code with the two-sided frame of [v3](../spec/v3.md) reads from the front and from behind; the reading says
+which in `twoSided` and `mirrored`, and the value is the right one either way. `requireTwoSided: true` accepts
+only such codes: set it when people can see your codes from behind, since the mirror image of an ordinary code
+now and then passes for another code.
+
 ## Read a camera
 
 Keep one reader per camera and give every frame's readings to a stabilizer. It confirms a code seen twice in

@@ -1,6 +1,7 @@
 package org.open3dpc
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -58,14 +59,16 @@ class ReaderTest {
         }
         fun quarter() = Grey(height, width, ByteArray(pixels.size).also { for (y in 0 until height) for (x in 0 until width) it[x * height + height - 1 - y] = pixels[y * width + x] })
     }
-    private class Fixture(val file: String, val payload: String, val rows: Int, val columns: Int, val image: Grey)
+    private class Fixture(val file: String, val payload: String, val rows: Int, val columns: Int, val mirrored: Boolean, val image: Grey)
 
-    private val fixtures = Json.parseToJsonElement(File(specification, "fixtures/manifest.json").readText()).jsonArray.map { it.jsonObject }.map { f ->
+    private val fixtures = fixturesOf("manifest.json")
+    private fun fixturesOf(manifest: String) = Json.parseToJsonElement(File(specification, "fixtures/$manifest").readText()).jsonArray.map { it.jsonObject }.map { f ->
         val name = f.getValue("file").jsonPrimitive.content
         val data = File(specification, "fixtures/$name").readBytes()
         val ends = data.indices.filter { data[it] == 10.toByte() }.take(3)
         val (w, h) = String(data, ends[0] + 1, ends[1] - ends[0] - 1).split(" ").map(String::toInt)
-        Fixture(name, f.getValue("payload").jsonPrimitive.content, f.getValue("h").jsonPrimitive.int, f.getValue("w").jsonPrimitive.int, Grey(w, h, data.copyOfRange(ends[2] + 1, data.size)))
+        Fixture(name, f.getValue("payload").jsonPrimitive.content, f.getValue("h").jsonPrimitive.int, f.getValue("w").jsonPrimitive.int,
+            f["mirrored"]?.jsonPrimitive?.boolean == true, Grey(w, h, data.copyOfRange(ends[2] + 1, data.size)))
     }
     private fun fixture(name: String) = fixtures.first { it.file == "$name.pgm" }
 
@@ -125,6 +128,45 @@ class ReaderTest {
                 image = image.quarter()
             }
         }
+    }
+
+    /** Two-sided codes from the front and from behind; a wrong payload or side is never allowed. */
+    @Test fun twoSidedCodesReadFromBothSides() {
+        val pictures = fixturesOf("manifest-v3.json")
+        assertEquals(10, pictures.size)
+        for (f in pictures) {
+            var image = f.image
+            var read = 0
+            for (turn in 0 until 4) {
+                for (angle in listOf(0.0, 3.0, 5.0, 8.0, 12.0, 20.0, 33.0)) {
+                    val found = Open3DPCReader(requireTwoSided = true).read(image.turned(angle).frame())
+                    assertTrue("${f.file} $turn $angle $found", found.all { it.bits == f.payload && it.rows == f.rows && it.columns == f.columns && it.twoSided && it.mirrored == f.mirrored })
+                    read += found.size
+                }
+                image = image.quarter()
+            }
+            println("read ${f.file}: $read of 28")
+            assertTrue("${f.file}: $read of 28", read >= 25)
+        }
+    }
+
+    @Test fun twoSidedCodesReadUnderGlare() {
+        var read = 0
+        var total = 0
+        for (f in fixturesOf("manifest-v3.json")) for ((radius, lift) in listOf(2 to 40, 4 to 40, 4 to 80)) {
+            val found = Open3DPCReader().read(f.image.turned(15.0).glared(radius, lift).frame())
+            assertTrue("${f.file} $radius/$lift $found", found.all { it.bits == f.payload && it.rows == f.rows && it.columns == f.columns && it.twoSided && it.mirrored == f.mirrored })
+            read += found.size
+            total++
+        }
+        println("two-sided under glare: $read of $total")
+        assertTrue("$read of $total", read >= total * 0.8)
+    }
+
+    @Test fun anOrdinaryCodeIsNotTwoSided() {
+        val frame = fixture("number-4242-4x6").image.turned(8.0).frame()
+        assertEquals(listOf(false to false), Open3DPCReader().read(frame).map { it.twoSided to it.mirrored })
+        assertEquals(0, Open3DPCReader(requireTwoSided = true).read(frame).size)
     }
 
     private fun nv12(raster: ReferenceRaster): Open3DPCFrame {

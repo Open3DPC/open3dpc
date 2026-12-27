@@ -22,6 +22,45 @@ struct Open3DPCValidationGates: Sendable, Equatable {
     static let strict = Self()
 }
 
+/// How a frame can be built, spec/v3.md §3: the thickness of its left and right sides (`x`) and of its top
+/// and bottom (`y`), in modules. A two-sided code shows its thick pair left and right, or, turned a quarter,
+/// at the ends.
+enum FrameKind: Sendable {
+    case thin, thickSides, thickEnds
+
+    var x: Double { self == .thickSides ? 1 : 0.5 }
+    var y: Double { self == .thickEnds ? 1 : 0.5 }
+
+    /// A two-sided frame is tried from this ratio of the two thicknesses on; perspective alone reaches it too.
+    private static let thickRatio = 1.2
+
+    static func possible(horizontal: Double, vertical: Double) -> [FrameKind] {
+        [.thin] + (horizontal >= vertical * thickRatio ? [.thickSides] : []) + (vertical >= horizontal * thickRatio ? [.thickEnds] : [])
+    }
+
+    /// Whether a grid seen in this frame can be a code: thick sides say which way the rows run.
+    func fits(_ geometry: Open3DPC.Geometry) -> Bool {
+        switch self {
+        case .thin: return geometry.isValidInSomeOrientation
+        case .thickSides: return geometry.isValidTwoSided
+        case .thickEnds: return Open3DPC.Geometry(height: geometry.width, width: geometry.height).isValidTwoSided
+        }
+    }
+}
+
+/// One way in from a corner, with the lead the orientation square must have over the runner-up.
+private struct CornerPath {
+    let u: Double
+    let v: Double
+    let lead: Double
+
+    /// A straight diagonal leaves the corner of a thick side at M and the orientation square at 1.5M, too close
+    /// to tell; one that goes twice as fast across the thick side tells them apart, 0.5M against M.
+    static let straight = [CornerPath(u: 1, v: 1, lead: 1.6)]
+    static let skewed = [CornerPath(u: 1, v: 0.5, lead: 1.4), CornerPath(u: 0.5, v: 1, lead: 1.4)]
+    static let all = straight + skewed
+}
+
 /// Extracts a profile-independent Open3D Print Code grid from live camera frames. The decoder
 /// reports the deepest stage reached for every plausible physical frame; completion policy stays
 /// in the scanner so a valid generic code never becomes an application action by itself.
@@ -113,7 +152,9 @@ final class Open3DPCFrameDecoder {
             base: UnsafeRawPointer(planeBase),
             width: CVPixelBufferGetWidthOfPlane(pixelBuffer, 0),
             height: CVPixelBufferGetHeightOfPlane(pixelBuffer, 0),
-            bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+            bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0),
+            chroma: CVPixelBufferGetPlaneCount(pixelBuffer) > 1 ? CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1).map { UnsafeRawPointer($0) } : nil,
+            chromaBytesPerRow: CVPixelBufferGetPlaneCount(pixelBuffer) > 1 ? CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1) : 0
         )
         let roiSize = CGSize(
             width: source.extent.width * (regionOfInterest?.width ?? 1),
@@ -422,6 +463,11 @@ final class Open3DPCFrameDecoder {
             let sampleMark = CFAbsoluteTimeGetCurrent()
             let sampling = sampledMatricesOnEitherAxis(from: image, validationGates: validationGates)
             sampleMilliseconds += elapsed(since: sampleMark)
+            if var sampled = sampling.matrices.first, sampled.kind == .thin,
+               let (kind, whole) = cutShort(in: luma, corners: registration, canvas: CGSize(width: image.width, height: image.height), sampled: sampled) {
+                sampled.kind = kind
+                return (whole, SamplingResult(matrices: [sampled], rejection: "", diagnostics: sampling.diagnostics, hasPhysicalSignature: true))
+            }
             return (registration, sampling)
         }
         guard let selected = registered.max(by: { samplingPriority($0.sampling) < samplingPriority($1.sampling) }) else {
@@ -456,7 +502,7 @@ final class Open3DPCFrameDecoder {
         var failureDetail = sampling.matrices[0].detail
         for sampled in sampling.matrices {
             let physical: Open3DPC.Validated
-            switch Open3DPC.validate(sampled.matrix) {
+            switch Open3DPC.validate(sampled.matrix, frame: sampled.kind) {
             case .success(let validated):
                 physical = validated
             case .failure(.invalidOrientation):
@@ -508,6 +554,67 @@ final class Open3DPCFrameDecoder {
         )
     }
 
+    /// The thick pair of a two-sided frame that was cut short. A quadrilateral found on the opening of a code
+    /// takes in a part of the frame that is as wide on all sides: the cells are where they should be, and the
+    /// frame looks thin. So look at the picture itself, outwards from the opening. At 0.7M a thin side has ended
+    /// and a thick one has not; at 1.25M both have. The frame with its corners, or nil when it is thin.
+    private func cutShort(
+        in luma: LumaPlane, corners: [CGPoint], canvas: CGSize, sampled: SampledMatrix
+    ) -> (FrameKind, [CGPoint])? {
+        guard let map = SquareToQuad(corners) else { return nil }
+        func point(_ x: Double, _ y: Double) -> CGPoint { map(x / Double(canvas.width), y / Double(canvas.height)) }
+        let left = Double(sampled.opening.minX), right = Double(sampled.opening.maxX)
+        let top = Double(sampled.opening.minY), bottom = Double(sampled.opening.maxY)
+        let moduleX = Double(sampled.measuredModule.width), moduleY = Double(sampled.measuredModule.height)
+        func apart(_ a: SIMD3<Double>, _ b: SIMD3<Double>) -> Double { let d = a - b; return (d * d).sum() }
+        // The share of the points along one side where the frame is M thick, not M/2 and not more.
+        func thickShare(at edge: Double, from: Double, to: Double, step: Double, upright: Bool) -> Double {
+            var hits = 0, seen = 0
+            for index in 1...9 {
+                let along = from + (to - from) * Double(index) / 10
+                func probe(_ distance: Double) -> SIMD3<Double>? {
+                    luma.colour(atImagePoint: upright ? point(edge + distance * step, along) : point(along, edge + distance * step))
+                }
+                guard let gap = probe(-0.25), let side = probe(0.25), let beyond = probe(0.7), let outside = probe(1.25) else { continue }
+                seen += 1
+                if apart(beyond, side) < apart(beyond, gap), apart(outside, gap) < apart(outside, side) { hits += 1 }
+            }
+            return seen >= 5 ? Double(hits) / Double(seen) : 0
+        }
+        func pair(_ one: Double, _ other: Double) -> Double { min(one, other) >= 0.2 ? (one + other) / 2 : 0 }
+        let sides = pair(thickShare(at: left, from: top, to: bottom, step: -moduleX, upright: true),
+                         thickShare(at: right, from: top, to: bottom, step: moduleX, upright: true))
+        let ends = pair(thickShare(at: top, from: left, to: right, step: -moduleY, upright: false),
+                        thickShare(at: bottom, from: left, to: right, step: moduleY, upright: false))
+        guard abs(sides - ends) >= 0.5 else { return nil }
+        let kind = sides > ends ? FrameKind.thickSides : .thickEnds
+        let x = kind.x * moduleX, y = kind.y * moduleY
+        return (kind, [point(left - x, top - y), point(right + x, top - y), point(right + x, bottom + y), point(left - x, bottom + y)])
+    }
+
+    /// The perspective map from the unit square, top left first and clockwise, onto a quadrilateral.
+    private struct SquareToQuad {
+        private let a, b, c, d, e, f, g, h: Double
+
+        init?(_ quad: [CGPoint]) {
+            guard quad.count == 4 else { return nil }
+            let x = quad.map { Double($0.x) }, y = quad.map { Double($0.y) }
+            let dx1 = x[1] - x[2], dx2 = x[3] - x[2], sx = x[0] - x[1] + x[2] - x[3]
+            let dy1 = y[1] - y[2], dy2 = y[3] - y[2], sy = y[0] - y[1] + y[2] - y[3]
+            let determinant = dx1 * dy2 - dx2 * dy1
+            guard abs(determinant) > 1e-9 else { return nil }
+            g = (sx * dy2 - dx2 * sy) / determinant
+            h = (dx1 * sy - sx * dy1) / determinant
+            a = x[1] - x[0] + g * x[1]; b = x[3] - x[0] + h * x[3]; c = x[0]
+            d = y[1] - y[0] + g * y[1]; e = y[3] - y[0] + h * y[3]; f = y[0]
+        }
+
+        func callAsFunction(_ u: Double, _ v: Double) -> CGPoint {
+            let w = g * u + h * v + 1
+            return CGPoint(x: (a * u + b * v + c) / w, y: (d * u + e * v + f) / w)
+        }
+    }
+
     /// The measurements that establish a physical code before any payload bit is sampled.
     private struct StructuralDiagnostics {
         let interiorBackgroundScore: Double
@@ -528,6 +635,19 @@ final class Open3DPCFrameDecoder {
         let width: Int
         let height: Int
         let bytesPerRow: Int
+        /// The interleaved chroma plane, half the size each way.
+        let chroma: UnsafeRawPointer?
+        let chromaBytesPerRow: Int
+
+        /// Brightness and colour of one pixel, or nil outside the picture. `point` as in `brightness`.
+        func colour(atImagePoint point: CGPoint) -> SIMD3<Double>? {
+            let x = Int(point.x.rounded(.down)), y = Int((CGFloat(height) - point.y).rounded(.down))
+            guard x >= 0, y >= 0, x < width, y < height else { return nil }
+            let light = Double(base.load(fromByteOffset: y * bytesPerRow + x, as: UInt8.self))
+            guard let chroma, x / 2 < width / 2, y / 2 < height / 2 else { return SIMD3(light, 0, 0) }
+            let pair = y / 2 * chromaBytesPerRow + x / 2 * 2
+            return SIMD3(light, Double(chroma.load(fromByteOffset: pair, as: UInt8.self)) * 1.5, Double(chroma.load(fromByteOffset: pair + 1, as: UInt8.self)) * 1.5)
+        }
 
         /// `point` is in Core Image space for the full frame: origin bottom-left.
         func brightness(atImagePoint point: CGPoint) -> Double {
@@ -574,6 +694,12 @@ final class Open3DPCFrameDecoder {
         let cellConfidences: [Open3DPCVisualMetrics.CellConfidence]
         let structuralScore: Double
         let samplingGrid: Open3DPCVisualMetrics.SamplingGrid?
+        /// The frame around the cells. A thin one can turn out to be cut short: see `cutShort`.
+        var kind: FrameKind
+        /// The opening inside the frame, in pixels of the rectified canvas.
+        let opening: CGRect
+        /// The measured module, across and down.
+        let measuredModule: CGSize
 
         var detail: String {
             "grid \(rows)×\(columns) · Mx/My \(String(format: "%.1f", horizontalModule))/\(String(format: "%.1f", verticalModule)) px · frame \(Int((edgeMaterialFraction * 100).rounded()))%"
@@ -736,6 +862,10 @@ final class Open3DPCFrameDecoder {
     /// it owes nothing to the lattice. A dark row or column from edge to edge has no cell borders to
     /// count and needs this; without that measurement the tie stays a tie.
     static let scaleAgreement = 0.08
+    /// With no module to measure against, a ratio of the two thicknesses above this is not a frame of one thickness.
+    static let thinRatioLimit = 1.6
+    /// The thicknesses differ by half a module or not at all, and glare takes the same off both: halfway between.
+    static let thickTolerance = 0.25
     static let scaleSeparation = 0.04
     /// Where the rays cross the orientation feature, as fractions of M from the frame's inner edge.
     static let featureRayFractions = [0.3, 0.5, 0.7]
@@ -843,34 +973,36 @@ final class Open3DPCFrameDecoder {
             outerFrame: CGRect(x: 0, y: 0, width: CGFloat(image.width), height: CGFloat(image.height))
         )
         let raw = sampledMatricesCore(from: image, samplingSpace: rawSpace, validationGates: validationGates)
-        guard let refined = refinedOuterFrame(in: image) else { return raw }
-        let registered = sampledMatricesCore(
-            from: refined.raster,
-            samplingSpace: SamplingSpace(canvasSize: rawSpace.canvasSize, outerFrame: refined.frame),
-            validationGates: validationGates
-        )
-        if registered.hasPhysicalSignature || !raw.hasPhysicalSignature,
-           registered.diagnostics?.horizontalFrameThickness != nil {
-            return registered
+        var best: SamplingResult?
+        for refined in refinedOuterFrames(in: image) {
+            let registered = sampledMatricesCore(
+                from: refined.raster,
+                samplingSpace: SamplingSpace(canvasSize: rawSpace.canvasSize, outerFrame: refined.frame),
+                validationGates: validationGates
+            )
+            guard registered.diagnostics?.horizontalFrameThickness != nil else { continue }
+            if !registered.matrices.isEmpty { best = registered; break }
+            if best.map({ registered.hasPhysicalSignature && !$0.hasPhysicalSignature }) ?? true { best = registered }
         }
-        return raw
+        guard let best, best.hasPhysicalSignature || !raw.hasPhysicalSignature else { return raw }
+        return best
     }
 
     /// Finds the material ring independently of the proposal boundary.  It is intentionally
     /// whole-edge based: isolated modules, glyph strokes, and a filled rectangle cannot score a
     /// four-sided ring with an opposite-colour interior.
-    private func refinedOuterFrame(in image: Raster) -> RefinedOuterFrame? {
+    private func refinedOuterFrames(in image: Raster) -> [RefinedOuterFrame] {
         let width = Double(image.width)
         let height = Double(image.height)
         let shortestSide = min(width, height)
         guard shortestSide >= 24 else {
-            return nil
+            return []
         }
         let probeSpan = max(1, shortestSide / 220)
         let samples = 15
         let field = ThresholdField(image: image, span: probeSpan)
         guard field.contrast >= 28 else {
-            return nil
+            return []
         }
 
         struct AxisLine {
@@ -1021,7 +1153,7 @@ final class Open3DPCFrameDecoder {
         /// inward about three times as far as a plain corner's frame line. It is the same ratio
         /// `hasSingleCornerStep` uses on the coarse quadrilateral, applied here to tell a code's
         /// frame from the card it is printed on — a card has four identical corners.
-        func hasCornerStep(_ ring: Ring) -> Bool {
+        func hasCornerStep(_ ring: Ring, along paths: [CornerPath]) -> Bool {
             let x0 = ring.left.position, x1 = ring.right.position
             let y0 = ring.top.position, y1 = ring.bottom.position
             // Normalized to the shorter side for the reason spelled out on `hasSingleCornerStep`:
@@ -1034,34 +1166,36 @@ final class Open3DPCFrameDecoder {
             let vScale = shortestSide / ringHeight
             let steps = 24
             let limit = 0.45
-            let runs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map { origin -> Double in
-                var lastMaterial = 0.0
-                var backgroundRun = 0
-                for index in 1...steps {
-                    let distance = limit * Double(index) / Double(steps)
-                    let u = origin.0 == 0 ? distance * uScale : 1 - distance * uScale
-                    let v = origin.1 == 0 ? distance * vScale : 1 - distance * vScale
-                    let x = x0 + (x1 - x0) * u
-                    let y = y0 + (y1 - y0) * v
-                    let brightness = image.brightness(x: x, y: y, span: probeSpan)
-                    let threshold = field(x, y)
-                    if ring.materialIsLight ? brightness > threshold : brightness < threshold {
-                        lastMaterial = distance
-                        backgroundRun = 0
-                    } else {
-                        backgroundRun += 1
-                        if backgroundRun >= 2 { break }
+            return paths.contains { path in
+                let runs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map { origin -> Double in
+                    var lastMaterial = 0.0
+                    var backgroundRun = 0
+                    for index in 1...steps {
+                        let distance = limit * Double(index) / Double(steps)
+                        let u = origin.0 == 0 ? distance * uScale * path.u : 1 - distance * uScale * path.u
+                        let v = origin.1 == 0 ? distance * vScale * path.v : 1 - distance * vScale * path.v
+                        let x = x0 + (x1 - x0) * u
+                        let y = y0 + (y1 - y0) * v
+                        let brightness = image.brightness(x: x, y: y, span: probeSpan)
+                        let threshold = field(x, y)
+                        if ring.materialIsLight ? brightness > threshold : brightness < threshold {
+                            lastMaterial = distance
+                            backgroundRun = 0
+                        } else {
+                            backgroundRun += 1
+                            if backgroundRun >= 2 { break }
+                        }
                     }
-                }
-                return lastMaterial
-            }.sorted()
-            return runs[3] >= 0.03 && runs[3] >= runs[2] * 1.6
+                    return lastMaterial
+                }.sorted()
+                return runs[3] >= 0.03 && runs[3] >= runs[2] * path.lead
+            }
         }
 
         // Rings are enumerated innermost-first and the first structurally sound one wins. The
         // outermost is usually the crop boundary; when that boundary is the code the inner
         // candidates simply fail and it is reached anyway.
-        var candidateRings: [Ring] = []
+        var candidateRings: [(ring: Ring, straight: Bool)] = []
         for materialIsLight in [false, true] {
             let lefts = candidateLines(from: 0, to: 0.35, vertical: true, materialIsLight: materialIsLight, outermostFirst: true)
             let rights = candidateLines(from: 0.65, to: 1, vertical: true, materialIsLight: materialIsLight, outermostFirst: false)
@@ -1105,8 +1239,9 @@ final class Open3DPCFrameDecoder {
                                 materialIsLight: materialIsLight, oppositeInteriorScore: interior
                             )
                             guard ring.score >= 0.80, interior >= 0.12 else { continue }
-                            guard hasCornerStep(ring) else { continue }
-                            candidateRings.append(ring)
+                            let straight = hasCornerStep(ring, along: CornerPath.straight)
+                            guard straight || hasCornerStep(ring, along: CornerPath.skewed) else { continue }
+                            candidateRings.append((ring, straight))
                         }
                     }
                 }
@@ -1115,21 +1250,25 @@ final class Open3DPCFrameDecoder {
         // Innermost first: on a card crop the code's frame is inside the boundary, and a ring that
         // encloses another sound ring cannot be the outer frame of the code the inner one is.
         let rings = candidateRings.sorted {
-            let lhs = ($0.right.position - $0.left.position) * ($0.bottom.position - $0.top.position)
-            let rhs = ($1.right.position - $1.left.position) * ($1.bottom.position - $1.top.position)
-            return lhs < rhs
+            func area(_ ring: Ring) -> Double { (ring.right.position - ring.left.position) * (ring.bottom.position - ring.top.position) }
+            return area($0.ring) < area($1.ring)
         }
-        if rings.isEmpty {
+        // The rules of a frame of one thickness first: the wider ones let a dark row of cells pass for a side, now
+        // and then, so they get a turn of their own, for a two-sided frame.
+        var found: [RefinedOuterFrame] = []
+        for thick in [false, true] {
+            for (ring, straight) in rings where thick || straight {
+                guard let refined = refinedFrame(for: ring, thick: thick) else { continue }
+                if !found.contains(where: { $0.frame == refined.frame }) { found.append(refined) }
+                break
+            }
         }
-        for ring in rings {
-            if let refined = refinedFrame(for: ring) { return refined }
-        }
-        return nil
+        return found
 
         /// The structural half of the search: everything that needs the ring's measured frame
         /// thickness. Separated so the enumeration above can try the next candidate instead of
         /// giving up on the first ring whose thickness does not hold together.
-        func refinedFrame(for ring: Ring) -> RefinedOuterFrame? {
+        func refinedFrame(for ring: Ring, thick: Bool) -> RefinedOuterFrame? {
         let crossX = (ring.left.position / width, ring.right.position / width)
         let crossY = (ring.top.position / height, ring.bottom.position / height)
         guard let leftThickness = materialRun(
@@ -1162,7 +1301,11 @@ final class Open3DPCFrameDecoder {
         // headroom here has to come from measuring the band better, not from widening the bound.
         let maximumThinFrame = min(outerWidth, outerHeight) * 0.18
         let maximumThicknessDisparity = 0.55
-        guard max(leftThickness, rightThickness, topThickness, bottomThickness) <= maximumThinFrame,
+        // The thick pair of a two-sided frame is held to the limit at half its thickness.
+        let thickSides = thick && min(leftThickness, rightThickness) > max(topThickness, bottomThickness) * 1.5
+        let thickEnds = thick && min(topThickness, bottomThickness) > max(leftThickness, rightThickness) * 1.5
+        guard max(leftThickness, rightThickness) / (thickSides ? 2 : 1) <= maximumThinFrame,
+              max(topThickness, bottomThickness) / (thickEnds ? 2 : 1) <= maximumThinFrame,
               abs(leftThickness - rightThickness) / max(leftThickness, rightThickness) <= maximumThicknessDisparity,
               abs(topThickness - bottomThickness) / max(topThickness, bottomThickness) <= maximumThicknessDisparity
         else {
@@ -1184,7 +1327,9 @@ final class Open3DPCFrameDecoder {
         guard joinedEnds >= 7 else { return nil }
         // A real ring changes to its opposite material immediately inside every straight edge.
         // Sampling at 40% of the measured line thickness past the inner contour stays inside the
-        // required M/2 quiet band while avoiding the orientation corner and ordinary modules.
+        // required M/2 quiet band while avoiding the orientation corner and ordinary modules. A thick
+        // side is M, so 20% of it past the contour is as deep.
+        let across = thickSides ? 0.70 : 0.90, down = thickEnds ? 0.70 : 0.90
         let safeFractions = [0.22, 0.36, 0.50, 0.64, 0.78]
         func isMaterial(_ x: Double, _ y: Double) -> Bool {
             let brightness = image.brightness(x: x, y: y, span: probeSpan)
@@ -1194,10 +1339,10 @@ final class Open3DPCFrameDecoder {
             let x = ring.left.position + (ring.right.position - ring.left.position) * fraction
             let y = ring.top.position + (ring.bottom.position - ring.top.position) * fraction
             return [
-                !isMaterial(ring.left.position + leftThickness * 0.90, y),
-                !isMaterial(ring.right.position - rightThickness * 0.90, y),
-                !isMaterial(x, ring.top.position + topThickness * 0.90),
-                !isMaterial(x, ring.bottom.position - bottomThickness * 0.90),
+                !isMaterial(ring.left.position + leftThickness * across, y),
+                !isMaterial(ring.right.position - rightThickness * across, y),
+                !isMaterial(x, ring.top.position + topThickness * down),
+                !isMaterial(x, ring.bottom.position - bottomThickness * down),
             ]
         }
         let innerBandScore = Double(innerBandBackgrounds.filter(\.self).count) / Double(innerBandBackgrounds.count)
@@ -1458,451 +1603,469 @@ final class Open3DPCFrameDecoder {
                 markerCornerScore: nil,
                 attachedMarker: nil
             )
-            var measuredMx = horizontalThickness * 2
-            var measuredMy = verticalThickness * 2
-            var edgeMeasured = false
-            let squareModuleAspectLimit = 1.12
-            // How far a hypothesis module may sit from the measured one.
-            let moduleAgreementTolerance = 0.20
-            let measuredModuleAspectRatio = max(measuredMx, measuredMy) / min(measuredMx, measuredMy)
-            diagnostics = StructuralDiagnostics(
-                interiorBackgroundScore: interiorBackground,
-                horizontalFrameThickness: horizontalThickness,
-                verticalFrameThickness: verticalThickness,
-                moduleAspectRatio: measuredModuleAspectRatio,
-                markerCornerScore: nil,
-                attachedMarker: nil
-            )
-            guard !validationGates.requireSquareModules || measuredModuleAspectRatio <= squareModuleAspectLimit else {
-                deepestDiagnostics = diagnostics
-                recordRejection(
-                    "rectified M is not square (Mx/My \(String(format: "%.2f", measuredModuleAspectRatio)))",
-                    .modulesNotSquare,
-                    priority: 3
-                )
-                continue
-            }
-
-            func cornerMaterialRun(_ corner: Corner, alongX: Bool, cross: Double) -> Double {
-                let step = max(0.5, shortestSide / 240)
-                let limit = (alongX ? width : height) * 0.6
-                var distance = 0.0
-                var lastMaterial = 0.0
-                var backgroundRun = 0
-                while distance <= limit {
-                    let along = (alongX ? corner.xDirection : corner.yDirection) > 0
-                        ? distance
-                        : (alongX ? width : height) - distance
-                    let x = alongX ? along : cross
-                    let y = alongX ? cross : along
-                    let brightness = image.brightness(x: x, y: y, span: 0, minimumHalf: 0)
-                    if isMaterial(brightness, at: x, y) {
-                        lastMaterial = distance
-                        backgroundRun = 0
-                    } else {
-                        backgroundRun += 1
-                        if backgroundRun >= 2 { break }
-                    }
-                    distance += step
-                }
-                return lastMaterial
-            }
-            // Probe one nominal module in from each edge: past the frame band, still inside the
-            // block. The block is large enough that a sizeable error in the seed still lands there.
-            let blockRuns = corners.map { corner -> (x: Double, y: Double) in
-                let crossY = corner.yDirection > 0 ? measuredMy : height - measuredMy
-                let crossX = corner.xDirection > 0 ? measuredMx : width - measuredMx
-                return (cornerMaterialRun(corner, alongX: true, cross: crossY),
-                        cornerMaterialRun(corner, alongX: false, cross: crossX))
-            }
-            if let best = blockRuns.enumerated().max(by: { min($0.element.x, $0.element.y) < min($1.element.x, $1.element.y) }) {
-                let others = blockRuns.enumerated().filter { $0.offset != best.offset }
-                let medianOther = others.map { min($0.element.x, $0.element.y) }.sorted()[1]
-                let blockMx = best.element.x / 1.5
-                let blockMy = best.element.y / 1.5
-                if min(best.element.x, best.element.y) >= medianOther * 1.8,
-                   blockMx / measuredMx > 0.55, blockMx / measuredMx < 1.9,
-                   blockMy / measuredMy > 0.55, blockMy / measuredMy < 1.9 {
-                    // Combine both estimates, weighted by precision rather than averaged evenly.
-                    // Edge localisation carries roughly the same absolute error either way, but it
-                    // reaches M differently: the line gives M = 2t, so 2σ; the block gives
-                    // M = b/1.5, so σ/1.5. Inverse-variance weights are then 2.25 : 0.25 — nine to
-                    // one for the block. An even average would discard most of its advantage.
-                    let blockWeight = 0.9
-                    measuredMx = blockWeight * blockMx + (1 - blockWeight) * measuredMx
-                    measuredMy = blockWeight * blockMy + (1 - blockWeight) * measuredMy
-                    // The frame's inner edge and the feature's far edge both turn material into
-                    // background, so blur or glare that moves one moves the other the same way: their
-                    // distance is M itself. Thickness and the corner block are runs of material, and
-                    // glare shrinks both.
-                    let corner = corners[best.offset]
-                    func featureEdge(alongX: Bool) -> Double? {
-                        let runs = Self.featureRayFractions.compactMap { fraction -> Double? in
-                            alongX
-                                ? frameEdgeTransition(
-                                    startX: corner.xDirection > 0 ? 0 : width - 1,
-                                    startY: corner.yDirection > 0 ? verticalThickness + fraction * measuredMy : height - verticalThickness - fraction * measuredMy,
-                                    deltaX: corner.xDirection > 0 ? 1 : -1, deltaY: 0, limit: width * 0.6)
-                                : frameEdgeTransition(
-                                    startX: corner.xDirection > 0 ? horizontalThickness + fraction * measuredMx : width - horizontalThickness - fraction * measuredMx,
-                                    startY: corner.yDirection > 0 ? 0 : height - 1,
-                                    deltaX: 0, deltaY: corner.yDirection > 0 ? 1 : -1, limit: height * 0.6)
-                        }
-                        return runs.count >= 2 ? median(runs) : nil
-                    }
-                    if let featureX = featureEdge(alongX: true), let featureY = featureEdge(alongX: false) {
-                        let edgeMx = featureX - (corner.xDirection > 0 ? leftThickness : rightThickness)
-                        let edgeMy = featureY - (corner.yDirection > 0 ? topThickness : bottomThickness)
-                        if abs(edgeMx / measuredMx - 1) < 0.3, abs(edgeMy / measuredMy - 1) < 0.3 {
-                            measuredMx = edgeMx
-                            measuredMy = edgeMy
-                            edgeMeasured = true
-                        }
-                    }
-                }
-            }
-            // The opening inside the frame is (W + 1) × (H + 1) modules whatever the blur: both of its
-            // edges move with the material. The whole frame, (W + 2) × (H + 2), grows and shrinks with it.
-            let openWidth = width - leftThickness - rightThickness
-            let openHeight = height - topThickness - bottomThickness
-            func scaleError(_ geometry: Open3DPC.Geometry) -> Double {
-                max(abs(openWidth / Double(geometry.width + 1) / measuredMx - 1),
-                    abs(openHeight / Double(geometry.height + 1) / measuredMy - 1))
-            }
-            let sampleSpan = min(measuredMx, measuredMy) * 0.12
-
-            func point(_ corner: Corner, xInset: Double, yInset: Double) -> (Double, Double) {
-                (
-                    corner.xDirection > 0 ? xInset : width - xInset,
-                    corner.yDirection > 0 ? yInset : height - yInset
-                )
-            }
-            /// Measure the marker itself, not the combined frame-and-marker 1.5M corner.
-            /// The square begins at the *inner* frame guides, which remain meaningful even if
-            /// perspective correction clipped or softened an outer frame edge.
-            func innerMarkerFrame(
-                for corner: Corner,
-                horizontalModule: Double,
-                verticalModule: Double,
-                imageWidth: Double,
-                imageHeight: Double,
-                horizontalFrameThickness: Double,
-                verticalFrameThickness: Double
-            ) -> CGRect {
-                CGRect(
-                    x: corner.xDirection > 0
-                        ? horizontalFrameThickness
-                        : imageWidth - horizontalFrameThickness - horizontalModule,
-                    y: corner.yDirection > 0
-                        ? verticalFrameThickness
-                        : imageHeight - verticalFrameThickness - verticalModule,
-                    width: horizontalModule,
-                    height: verticalModule
-                )
-            }
-            func attachedMarker(
-                for corner: Corner,
-                horizontalModule: Double,
-                verticalModule: Double,
-                score: Double,
-                imageWidth: Double,
-                imageHeight: Double,
-                samplingSpace: SamplingSpace
-            ) -> Open3DPCVisualMetrics.AttachedMarker {
-                let local = innerMarkerFrame(
-                    for: corner,
-                    horizontalModule: horizontalModule,
-                    verticalModule: verticalModule,
-                    imageWidth: imageWidth,
-                    imageHeight: imageHeight,
+            for kind in FrameKind.possible(horizontal: horizontalThickness, vertical: verticalThickness) {
+                var measuredMx = horizontalThickness / kind.x
+                var measuredMy = verticalThickness / kind.y
+                var edgeMeasured = false
+                let squareModuleAspectLimit = 1.12
+                // How far a hypothesis module may sit from the measured one.
+                let moduleAgreementTolerance = 0.20
+                let measuredModuleAspectRatio = max(measuredMx, measuredMy) / min(measuredMx, measuredMy)
+                diagnostics = StructuralDiagnostics(
+                    interiorBackgroundScore: interiorBackground,
                     horizontalFrameThickness: horizontalThickness,
-                    verticalFrameThickness: verticalThickness
+                    verticalFrameThickness: verticalThickness,
+                    moduleAspectRatio: measuredModuleAspectRatio,
+                    markerCornerScore: nil,
+                    attachedMarker: nil
                 )
-                let scaleX = samplingSpace.outerFrame.width / CGFloat(imageWidth)
-                let scaleY = samplingSpace.outerFrame.height / CGFloat(imageHeight)
-                return .init(
-                    frame: CGRect(
-                        x: samplingSpace.outerFrame.minX + local.minX * scaleX,
-                        y: samplingSpace.outerFrame.minY + local.minY * scaleY,
-                        width: local.width * scaleX,
-                        height: local.height * scaleY
-                    ),
-                    horizontalModule: horizontalModule * Double(scaleX),
-                    verticalModule: verticalModule * Double(scaleY),
-                    materialScore: score
-                )
-            }
-            func cornerBlockScore(_ corner: Corner, horizontalModule: Double, verticalModule: Double) -> Double {
-                let marker = innerMarkerFrame(
-                    for: corner,
-                    horizontalModule: horizontalModule,
-                    verticalModule: verticalModule,
-                    imageWidth: width,
-                    imageHeight: height,
-                    horizontalFrameThickness: horizontalThickness,
-                    verticalFrameThickness: verticalThickness
-                )
-                return materialFraction(
-                    centerX: marker.midX,
-                    centerY: marker.midY,
-                    xRadius: horizontalModule * 0.34,
-                    yRadius: verticalModule * 0.34,
-                    span: sampleSpan
-                )
-            }
-            let measuredMarkerCandidates = corners.filter {
-                cornerBlockScore($0, horizontalModule: measuredMx, verticalModule: measuredMy) >= 0.88
-            }
-            let shapes = validationGates.shapes
-            // With the shapes known, each one is tried at the module its own frame gives, so a module
-            // measured wrong under glare cannot reject the code here.
-            guard measuredMarkerCandidates.count == 1 || shapes != nil else {
-                deepestDiagnostics = diagnostics
-                recordRejection(
-                    measuredMarkerCandidates.isEmpty
-                        ? "no unique frame-attached M×M marker from inner frame guides"
-                        : "ambiguous frame-attached corner markers",
-                    measuredMarkerCandidates.isEmpty ? .noUniqueAttachedMarker : .ambiguousCornerMarkers,
-                    priority: 3
-                )
-                continue
-            }
-            let measuredMarker = measuredMarkerCandidates.count == 1 ? measuredMarkerCandidates.first : nil
-            let measuredMarkerScore = measuredMarker.map {
-                cornerBlockScore($0, horizontalModule: measuredMx, verticalModule: measuredMy)
-            }
-            diagnostics = StructuralDiagnostics(
-                interiorBackgroundScore: interiorBackground,
-                horizontalFrameThickness: horizontalThickness,
-                verticalFrameThickness: verticalThickness,
-                moduleAspectRatio: measuredModuleAspectRatio,
-                markerCornerScore: measuredMarkerScore,
-                attachedMarker: measuredMarker.map {
-                    attachedMarker(
-                        for: $0,
-                        horizontalModule: measuredMx,
-                        verticalModule: measuredMy,
-                        score: measuredMarkerScore ?? 0,
-                        imageWidth: width,
-                        imageHeight: height,
-                        samplingSpace: samplingSpace
-                    )
-                }
-            )
-            deepestDiagnostics = diagnostics
-
-            // The accepted shapes this frame can be, each at the module its own frame gives. Glare that
-            // thins the frame shrinks the outside and widens the opening by the same amount, so their
-            // mean, (W + 1.5) modules, holds still. A shape is kept while the module it gives across and
-            // down agree and stay near what was measured, so the hint never forces a picture into a shape
-            // it does not have: a shape one row too many gives a module shorter than any glare explains.
-            var hintedErrors: [Open3DPC.Geometry: Double] = [:]
-            for geometry in shapes ?? [] {
-                let across = (width + openWidth) / Double(2 * geometry.width + 3)
-                let down = (height + openHeight) / Double(2 * geometry.height + 3)
-                let aspect = abs(across / down - 1)
-                let ratios = [across / measuredMx, down / measuredMy]
-                let agrees = edgeMeasured
-                    ? ratios.allSatisfy { abs($0 - 1) <= Self.hintedEdgeLimit }
-                    : ratios.allSatisfy { Self.hintedRunRange.contains($0) }
-                guard min(width / Double(geometry.width + 2), height / Double(geometry.height + 2)) >= 2.5,
-                      aspect <= Self.hintedAspectLimit, agrees else { continue }
-                hintedErrors[geometry] = edgeMeasured ? ratios.map { abs($0 - 1) }.max()! : aspect
-            }
-
-            let estimatedRows = Int((openHeight / measuredMy).rounded()) - 1
-            let estimatedColumns = Int((openWidth / measuredMx).rounded()) - 1
-            let geometries = shapes != nil
-                ? hintedErrors.sorted { $0.value < $1.value }.map(\.key)
-                : (-1...1).flatMap { rowOffset in
-                (-1...1).compactMap { columnOffset -> Open3DPC.Geometry? in
-                    let geometry = Open3DPC.Geometry(
-                        height: estimatedRows + rowOffset,
-                        width: estimatedColumns + columnOffset
-                    )
-                    let horizontalModule = width / Double(geometry.width + 2)
-                    let verticalModule = height / Double(geometry.height + 2)
-                    // The lattice is measured in image orientation, which for a quarter-turned code
-                    // is the transpose of its normalized geometry. Filtering on `isValid` here
-                    // discarded every hypothesis for a portrait code before rotation normalization
-                    // could run.
-                    guard geometry.isValidInSomeOrientation,
-                          min(horizontalModule, verticalModule) >= 2.5,
-                          scaleError(geometry) <= moduleAgreementTolerance else {
-                        return nil
-                    }
-                    return geometry
-                }
-            }
-            guard !geometries.isEmpty else {
-                deepestDiagnostics = diagnostics
-                recordRejection(
-                    shapes != nil ? "frame fits none of the accepted shapes" : "frame scale does not fit a protocol-valid grid",
-                    .noProtocolValidGrid,
-                    priority: 5
-                )
-                continue
-            }
-
-            for geometry in geometries {
-                let rows = geometry.height
-                let columns = geometry.width
-                let horizontalModule = width / Double(columns + 2)
-                let verticalModule = height / Double(rows + 2)
-                let moduleAspectRatio = max(horizontalModule, verticalModule) / min(horizontalModule, verticalModule)
-                guard !validationGates.requireSquareModules || moduleAspectRatio <= squareModuleAspectLimit else {
+                guard !validationGates.requireSquareModules || measuredModuleAspectRatio <= squareModuleAspectLimit else {
+                    deepestDiagnostics = diagnostics
                     recordRejection(
-                        "grid modules are not square (Mx/My \(String(format: "%.2f", moduleAspectRatio)))",
+                        "rectified M is not square (Mx/My \(String(format: "%.2f", measuredModuleAspectRatio)))",
                         .modulesNotSquare,
-                        priority: 5
+                        priority: 3
                     )
                     continue
                 }
-                let markerCandidates = corners.filter {
-                    cornerBlockScore($0, horizontalModule: horizontalModule, verticalModule: verticalModule) >= 0.88
+
+                func cornerMaterialRun(_ corner: Corner, alongX: Bool, cross: Double) -> Double {
+                    let step = max(0.5, shortestSide / 240)
+                    let limit = (alongX ? width : height) * 0.6
+                    var distance = 0.0
+                    var lastMaterial = 0.0
+                    var backgroundRun = 0
+                    while distance <= limit {
+                        let along = (alongX ? corner.xDirection : corner.yDirection) > 0
+                            ? distance
+                            : (alongX ? width : height) - distance
+                        let x = alongX ? along : cross
+                        let y = alongX ? cross : along
+                        let brightness = image.brightness(x: x, y: y, span: 0, minimumHalf: 0)
+                        if isMaterial(brightness, at: x, y) {
+                            lastMaterial = distance
+                            backgroundRun = 0
+                        } else {
+                            backgroundRun += 1
+                            if backgroundRun >= 2 { break }
+                        }
+                        distance += step
+                    }
+                    return lastMaterial
                 }
-                guard markerCandidates.count == 1,
-                      let marker = markerCandidates.first,
-                      shapes != nil || marker.id == measuredMarker?.id else {
-                    recordRejection("corner marker does not agree with measured frame scale", .markerDisagreesWithScale, priority: 5)
+                // Probe one nominal module in from each edge: past the frame band, still inside the
+                // block. The block is large enough that a sizeable error in the seed still lands there.
+                let blockRuns = corners.map { corner -> (x: Double, y: Double) in
+                    let crossY = corner.yDirection > 0 ? (kind.y + 0.5) * measuredMy : height - (kind.y + 0.5) * measuredMy
+                    let crossX = corner.xDirection > 0 ? (kind.x + 0.5) * measuredMx : width - (kind.x + 0.5) * measuredMx
+                    return (cornerMaterialRun(corner, alongX: true, cross: crossY),
+                            cornerMaterialRun(corner, alongX: false, cross: crossX))
+                }
+                if let best = blockRuns.enumerated().max(by: { min($0.element.x, $0.element.y) < min($1.element.x, $1.element.y) }) {
+                    let others = blockRuns.enumerated().filter { $0.offset != best.offset }
+                    let medianOther = others.map { min($0.element.x, $0.element.y) }.sorted()[1]
+                    let blockMx = best.element.x / (1 + kind.x)
+                    let blockMy = best.element.y / (1 + kind.y)
+                    if min(best.element.x, best.element.y) >= medianOther * (kind == .thin ? 1.8 : 1.3),
+                       blockMx / measuredMx > 0.55, blockMx / measuredMx < 1.9,
+                       blockMy / measuredMy > 0.55, blockMy / measuredMy < 1.9 {
+                        // Combine both estimates, weighted by precision rather than averaged evenly.
+                        // Edge localisation carries roughly the same absolute error either way, but it
+                        // reaches M differently: the line gives M = 2t, so 2σ; the block gives
+                        // M = b/1.5, so σ/1.5. Inverse-variance weights are then 2.25 : 0.25 — nine to
+                        // one for the block. An even average would discard most of its advantage.
+                        let blockWeight = 0.9
+                        measuredMx = blockWeight * blockMx + (1 - blockWeight) * measuredMx
+                        measuredMy = blockWeight * blockMy + (1 - blockWeight) * measuredMy
+                        // The frame's inner edge and the feature's far edge both turn material into
+                        // background, so blur or glare that moves one moves the other the same way: their
+                        // distance is M itself. Thickness and the corner block are runs of material, and
+                        // glare shrinks both.
+                        let corner = corners[best.offset]
+                        func featureEdge(alongX: Bool) -> Double? {
+                            let runs = Self.featureRayFractions.compactMap { fraction -> Double? in
+                                alongX
+                                    ? frameEdgeTransition(
+                                        startX: corner.xDirection > 0 ? 0 : width - 1,
+                                        startY: corner.yDirection > 0 ? verticalThickness + fraction * measuredMy : height - verticalThickness - fraction * measuredMy,
+                                        deltaX: corner.xDirection > 0 ? 1 : -1, deltaY: 0, limit: width * 0.6)
+                                    : frameEdgeTransition(
+                                        startX: corner.xDirection > 0 ? horizontalThickness + fraction * measuredMx : width - horizontalThickness - fraction * measuredMx,
+                                        startY: corner.yDirection > 0 ? 0 : height - 1,
+                                        deltaX: 0, deltaY: corner.yDirection > 0 ? 1 : -1, limit: height * 0.6)
+                            }
+                            return runs.count >= 2 ? median(runs) : nil
+                        }
+                        if let featureX = featureEdge(alongX: true), let featureY = featureEdge(alongX: false) {
+                            let edgeMx = featureX - (corner.xDirection > 0 ? leftThickness : rightThickness)
+                            let edgeMy = featureY - (corner.yDirection > 0 ? topThickness : bottomThickness)
+                            if abs(edgeMx / measuredMx - 1) < 0.3, abs(edgeMy / measuredMy - 1) < 0.3 {
+                                measuredMx = edgeMx
+                                measuredMy = edgeMy
+                                edgeMeasured = true
+                            }
+                        }
+                    }
+                }
+                // Which frame this is, by the difference of the two thicknesses in modules, each measured along
+                // its own axis: perspective cannot change it, and glare thins both alike.
+                let difference = horizontalThickness / measuredMx - verticalThickness / measuredMy
+                let anotherFrame = edgeMeasured
+                    ? abs(difference - (kind.x - kind.y)) > Self.thickTolerance
+                    : kind != .thin || max(horizontalThickness / verticalThickness, verticalThickness / horizontalThickness) > Self.thinRatioLimit
+                if anotherFrame {
+                    recordRejection("frame sides do not fit this kind of frame", .frameThicknessInconsistent, priority: 2)
                     continue
                 }
-                let markerScore = cornerBlockScore(marker, horizontalModule: horizontalModule, verticalModule: verticalModule)
-                let markerRow = marker.yDirection > 0 ? 0 : rows - 1
-                let markerColumn = marker.xDirection > 0 ? 0 : columns - 1
+                // The opening inside the frame is (W + 1) × (H + 1) modules whatever the blur: both of its
+                // edges move with the material. The whole frame, (W + 2) × (H + 2) when thin, grows and shrinks with it.
+                let openWidth = width - leftThickness - rightThickness
+                let openHeight = height - topThickness - bottomThickness
+                func scaleError(_ geometry: Open3DPC.Geometry) -> Double {
+                    max(abs(openWidth / Double(geometry.width + 1) / measuredMx - 1),
+                        abs(openHeight / Double(geometry.height + 1) / measuredMy - 1))
+                }
+                let sampleSpan = min(measuredMx, measuredMy) * 0.12
+
                 func point(_ corner: Corner, xInset: Double, yInset: Double) -> (Double, Double) {
                     (
                         corner.xDirection > 0 ? xInset : width - xInset,
                         corner.yDirection > 0 ? yInset : height - yInset
                     )
                 }
-
-                var frameHits = 0
-                var frameTotal = 0
-                for index in 1...18 {
-                    let x = width * Double(index) / 19
-                    let y = height * Double(index) / 19
-                    let points = [
-                        (x, verticalModule * 0.25),
-                        (x, height - verticalModule * 0.25),
-                        (horizontalModule * 0.25, y),
-                        (width - horizontalModule * 0.25, y),
-                    ]
-                    for (x, y) in points {
-                        if isMaterial(image.brightness(x: x, y: y, span: sampleSpan), at: x, y) { frameHits += 1 }
-                        frameTotal += 1
-                    }
+                /// Measure the marker itself, not the combined frame-and-marker 1.5M corner.
+                /// The square begins at the *inner* frame guides, which remain meaningful even if
+                /// perspective correction clipped or softened an outer frame edge.
+                func innerMarkerFrame(
+                    for corner: Corner,
+                    horizontalModule: Double,
+                    verticalModule: Double,
+                    imageWidth: Double,
+                    imageHeight: Double,
+                    horizontalFrameThickness: Double,
+                    verticalFrameThickness: Double
+                ) -> CGRect {
+                    CGRect(
+                        x: corner.xDirection > 0
+                            ? horizontalFrameThickness
+                            : imageWidth - horizontalFrameThickness - horizontalModule,
+                        y: corner.yDirection > 0
+                            ? verticalFrameThickness
+                            : imageHeight - verticalFrameThickness - verticalModule,
+                        width: horizontalModule,
+                        height: verticalModule
+                    )
                 }
-                let frameScore = Double(frameHits) / Double(frameTotal)
-                guard !validationGates.requireOuterFrameContinuity || frameScore >= 0.76 else {
-                    recordRejection("outer frame continuity \(Int((frameScore * 100).rounded()))%", .outerFrameDiscontinuous, priority: 2)
-                    continue
-                }
-                physicalSignatureSeen = true
-
-                let gridMarkerQuietPoints: [(Double, Double)] = [
-                    point(marker, xInset: 1.75 * horizontalModule, yInset: verticalModule),
-                    point(marker, xInset: horizontalModule, yInset: 1.75 * verticalModule),
-                    point(marker, xInset: 1.75 * horizontalModule, yInset: 1.75 * verticalModule),
-                ]
-                // The three immediate M/2 samples are geometric evidence, not a tolerance
-                // bucket. Letting one slip through is exactly how a 3×6 lattice can imitate a
-                // real 2×6 marker in a smooth raster.
-                let markerQuietBandIsClear = gridMarkerQuietPoints.allSatisfy {
-                    !isMaterial(image.brightness(x: $0.0, y: $0.1, span: sampleSpan), at: $0.0, $0.1)
-                }
-                guard !validationGates.requireMarkerQuietBand || markerQuietBandIsClear else {
-                    recordRejection("marker-to-module M/2 background band missing", .markerQuietBandMissing, priority: 3)
-                    continue
-                }
-                var quietPoints = gridMarkerQuietPoints
-                for row in 0..<rows {
-                    for column in 0..<columns where row != markerRow || column != markerColumn {
-                        let centerX = (Double(column) + 1.5) * horizontalModule
-                        let centerY = (Double(row) + 1.5) * verticalModule
-                        if column == 0 { quietPoints.append((0.75 * horizontalModule, centerY)) }
-                        if column == columns - 1 { quietPoints.append((width - 0.75 * horizontalModule, centerY)) }
-                        if row == 0 { quietPoints.append((centerX, 0.75 * verticalModule)) }
-                        if row == rows - 1 { quietPoints.append((centerX, height - 0.75 * verticalModule)) }
-                    }
-                }
-                let quietHits = quietPoints.filter {
-                    !isMaterial(image.brightness(x: $0.0, y: $0.1, span: sampleSpan), at: $0.0, $0.1)
-                }.count
-                let quietScore = Double(quietHits) / Double(quietPoints.count)
-                guard !validationGates.requireModuleQuietBands || quietScore >= 0.84 else {
-                    recordRejection("M/2 background band missing \(Int((quietScore * 100).rounded()))%", .moduleQuietBandMissing, priority: 3)
-                    continue
-                }
-
-                var sampled: [[Open3DPC.Cell]] = []
-                var confidences: [Open3DPCVisualMetrics.CellConfidence] = []
-                var lowestConfidence = 1.0
-                for row in 0..<rows {
-                    var values: [Open3DPC.Cell] = []
-                    for column in 0..<columns {
-                        if row == markerRow, column == markerColumn {
-                            values.append(.orientation)
-                            continue
-                        }
-                        let fraction = materialFraction(
-                            centerX: (Double(column) + 1.5) * horizontalModule,
-                            centerY: (Double(row) + 1.5) * verticalModule,
-                            xRadius: horizontalModule * 0.30,
-                            yRadius: verticalModule * 0.30,
-                            span: sampleSpan
-                        )
-                        let confidence = abs(fraction - 0.5) * 2
-                        confidences.append(.init(row: row, column: column, confidence: confidence))
-                        lowestConfidence = min(lowestConfidence, confidence)
-                        values.append(fraction >= 0.5 ? .one : .zero)
-                    }
-                    sampled.append(values)
-                }
-                guard lowestConfidence >= 0.30 else {
-                    recordRejection("ambiguous cell confidence \(Int((lowestConfidence * 100).rounded()))%", .ambiguousCellConfidence, priority: 4)
-                    continue
-                }
-                let structuralScore = 0.45 * frameScore + 0.25 * markerScore + 0.20 * quietScore + 0.10 * lowestConfidence
-                candidates.append(SampledMatrix(
-                    matrix: Open3DPC.Matrix(rows: sampled),
-                    rows: rows,
-                    columns: columns,
-                    module: min(horizontalModule, verticalModule),
-                    edgeMaterialFraction: frameScore,
-                    horizontalModule: horizontalModule,
-                    verticalModule: verticalModule,
-                    markerScore: markerScore,
-                    quietBandScore: quietScore,
-                    lowestCellConfidence: lowestConfidence,
-                    scaleError: hintedErrors[geometry] ?? scaleError(geometry),
-                    edgeMeasured: edgeMeasured || shapes != nil,
-                    diagnostics: StructuralDiagnostics(
-                        interiorBackgroundScore: interiorBackground,
+                func attachedMarker(
+                    for corner: Corner,
+                    horizontalModule: Double,
+                    verticalModule: Double,
+                    score: Double,
+                    imageWidth: Double,
+                    imageHeight: Double,
+                    samplingSpace: SamplingSpace
+                ) -> Open3DPCVisualMetrics.AttachedMarker {
+                    let local = innerMarkerFrame(
+                        for: corner,
+                        horizontalModule: horizontalModule,
+                        verticalModule: verticalModule,
+                        imageWidth: imageWidth,
+                        imageHeight: imageHeight,
                         horizontalFrameThickness: horizontalThickness,
-                        verticalFrameThickness: verticalThickness,
-                        moduleAspectRatio: moduleAspectRatio,
-                        markerCornerScore: markerScore,
-                        attachedMarker: attachedMarker(
-                            for: measuredMarker ?? marker,
-                            horizontalModule: measuredMarker == nil ? horizontalModule : measuredMx,
-                            verticalModule: measuredMarker == nil ? verticalModule : measuredMy,
-                            score: measuredMarkerScore ?? markerScore,
+                        verticalFrameThickness: verticalThickness
+                    )
+                    let scaleX = samplingSpace.outerFrame.width / CGFloat(imageWidth)
+                    let scaleY = samplingSpace.outerFrame.height / CGFloat(imageHeight)
+                    return .init(
+                        frame: CGRect(
+                            x: samplingSpace.outerFrame.minX + local.minX * scaleX,
+                            y: samplingSpace.outerFrame.minY + local.minY * scaleY,
+                            width: local.width * scaleX,
+                            height: local.height * scaleY
+                        ),
+                        horizontalModule: horizontalModule * Double(scaleX),
+                        verticalModule: verticalModule * Double(scaleY),
+                        materialScore: score
+                    )
+                }
+                func cornerBlockScore(_ corner: Corner, horizontalModule: Double, verticalModule: Double) -> Double {
+                    let marker = innerMarkerFrame(
+                        for: corner,
+                        horizontalModule: horizontalModule,
+                        verticalModule: verticalModule,
+                        imageWidth: width,
+                        imageHeight: height,
+                        horizontalFrameThickness: horizontalThickness,
+                        verticalFrameThickness: verticalThickness
+                    )
+                    return materialFraction(
+                        centerX: marker.midX,
+                        centerY: marker.midY,
+                        xRadius: horizontalModule * 0.34,
+                        yRadius: verticalModule * 0.34,
+                        span: sampleSpan
+                    )
+                }
+                let measuredMarkerCandidates = corners.filter {
+                    cornerBlockScore($0, horizontalModule: measuredMx, verticalModule: measuredMy) >= 0.88
+                }
+                let shapes = validationGates.shapes
+                // With the shapes known, each one is tried at the module its own frame gives, so a module
+                // measured wrong under glare cannot reject the code here.
+                guard measuredMarkerCandidates.count == 1 || shapes != nil else {
+                    deepestDiagnostics = diagnostics
+                    recordRejection(
+                        measuredMarkerCandidates.isEmpty
+                            ? "no unique frame-attached M×M marker from inner frame guides"
+                            : "ambiguous frame-attached corner markers",
+                        measuredMarkerCandidates.isEmpty ? .noUniqueAttachedMarker : .ambiguousCornerMarkers,
+                        priority: 3
+                    )
+                    continue
+                }
+                let measuredMarker = measuredMarkerCandidates.count == 1 ? measuredMarkerCandidates.first : nil
+                let measuredMarkerScore = measuredMarker.map {
+                    cornerBlockScore($0, horizontalModule: measuredMx, verticalModule: measuredMy)
+                }
+                diagnostics = StructuralDiagnostics(
+                    interiorBackgroundScore: interiorBackground,
+                    horizontalFrameThickness: horizontalThickness,
+                    verticalFrameThickness: verticalThickness,
+                    moduleAspectRatio: measuredModuleAspectRatio,
+                    markerCornerScore: measuredMarkerScore,
+                    attachedMarker: measuredMarker.map {
+                        attachedMarker(
+                            for: $0,
+                            horizontalModule: measuredMx,
+                            verticalModule: measuredMy,
+                            score: measuredMarkerScore ?? 0,
                             imageWidth: width,
                             imageHeight: height,
                             samplingSpace: samplingSpace
                         )
-                    ),
-                    cellConfidences: confidences,
-                    structuralScore: structuralScore,
-                    samplingGrid: .init(
-                        canvasSize: samplingSpace.canvasSize,
-                        outerFrame: samplingSpace.outerFrame,
-                        geometry: geometry,
-                        horizontalModule: horizontalModule,
-                        verticalModule: verticalModule
+                    }
+                )
+                deepestDiagnostics = diagnostics
+
+                // The accepted shapes this frame can be, each at the module its own frame gives. Glare that
+                // thins the frame shrinks the outside and widens the opening by the same amount, so their
+                // mean, (W + 1.5) modules for a thin frame, holds still. A shape is kept while the module it gives across and
+                // down agree and stay near what was measured, so the hint never forces a picture into a shape
+                // it does not have: a shape one row too many gives a module shorter than any glare explains.
+                var hintedErrors: [Open3DPC.Geometry: Double] = [:]
+                for geometry in shapes ?? [] where kind.fits(geometry) {
+                    let across = (width + openWidth) / (2 * (Double(geometry.width) + 1 + kind.x))
+                    let down = (height + openHeight) / (2 * (Double(geometry.height) + 1 + kind.y))
+                    let aspect = abs(across / down - 1)
+                    let ratios = [across / measuredMx, down / measuredMy]
+                    let agrees = edgeMeasured
+                        ? ratios.allSatisfy { abs($0 - 1) <= Self.hintedEdgeLimit }
+                        : ratios.allSatisfy { Self.hintedRunRange.contains($0) }
+                    guard min(width / (Double(geometry.width) + 1 + 2 * kind.x), height / (Double(geometry.height) + 1 + 2 * kind.y)) >= 2.5,
+                          aspect <= Self.hintedAspectLimit, agrees else { continue }
+                    hintedErrors[geometry] = edgeMeasured ? ratios.map { abs($0 - 1) }.max()! : aspect
+                }
+
+                let estimatedRows = Int((openHeight / measuredMy).rounded()) - 1
+                let estimatedColumns = Int((openWidth / measuredMx).rounded()) - 1
+                let geometries = shapes != nil
+                    ? hintedErrors.sorted { $0.value < $1.value }.map(\.key)
+                    : (-1...1).flatMap { rowOffset in
+                    (-1...1).compactMap { columnOffset -> Open3DPC.Geometry? in
+                        let geometry = Open3DPC.Geometry(
+                            height: estimatedRows + rowOffset,
+                            width: estimatedColumns + columnOffset
+                        )
+                        let horizontalModule = width / (Double(geometry.width) + 1 + 2 * kind.x)
+                        let verticalModule = height / (Double(geometry.height) + 1 + 2 * kind.y)
+                        // The lattice is measured in image orientation, which for a quarter-turned code
+                        // is the transpose of its normalized geometry. Filtering on `isValid` here
+                        // discarded every hypothesis for a portrait code before rotation normalization
+                        // could run.
+                        guard kind.fits(geometry),
+                              min(horizontalModule, verticalModule) >= 2.5,
+                              scaleError(geometry) <= moduleAgreementTolerance else {
+                            return nil
+                        }
+                        return geometry
+                    }
+                }
+                guard !geometries.isEmpty else {
+                    deepestDiagnostics = diagnostics
+                    recordRejection(
+                        shapes != nil ? "frame fits none of the accepted shapes" : "frame scale does not fit a protocol-valid grid",
+                        .noProtocolValidGrid,
+                        priority: 5
                     )
-                ))
+                    continue
+                }
+
+                for geometry in geometries {
+                    let rows = geometry.height
+                    let columns = geometry.width
+                    let horizontalModule = width / (Double(columns) + 1 + 2 * kind.x)
+                    let verticalModule = height / (Double(rows) + 1 + 2 * kind.y)
+                    let moduleAspectRatio = max(horizontalModule, verticalModule) / min(horizontalModule, verticalModule)
+                    guard !validationGates.requireSquareModules || moduleAspectRatio <= squareModuleAspectLimit else {
+                        recordRejection(
+                            "grid modules are not square (Mx/My \(String(format: "%.2f", moduleAspectRatio)))",
+                            .modulesNotSquare,
+                            priority: 5
+                        )
+                        continue
+                    }
+                    let markerCandidates = corners.filter {
+                        cornerBlockScore($0, horizontalModule: horizontalModule, verticalModule: verticalModule) >= 0.88
+                    }
+                    guard markerCandidates.count == 1,
+                          let marker = markerCandidates.first,
+                          shapes != nil || marker.id == measuredMarker?.id else {
+                        recordRejection("corner marker does not agree with measured frame scale", .markerDisagreesWithScale, priority: 5)
+                        continue
+                    }
+                    let markerScore = cornerBlockScore(marker, horizontalModule: horizontalModule, verticalModule: verticalModule)
+                    let markerRow = marker.yDirection > 0 ? 0 : rows - 1
+                    let markerColumn = marker.xDirection > 0 ? 0 : columns - 1
+                    func point(_ corner: Corner, xInset: Double, yInset: Double) -> (Double, Double) {
+                        (
+                            corner.xDirection > 0 ? xInset : width - xInset,
+                            corner.yDirection > 0 ? yInset : height - yInset
+                        )
+                    }
+
+                    var frameHits = 0
+                    var frameTotal = 0
+                    for index in 1...18 {
+                        let x = width * Double(index) / 19
+                        let y = height * Double(index) / 19
+                        let points = [
+                            (x, verticalModule * kind.y / 2),
+                            (x, height - verticalModule * kind.y / 2),
+                            (horizontalModule * kind.x / 2, y),
+                            (width - horizontalModule * kind.x / 2, y),
+                        ]
+                        for (x, y) in points {
+                            if isMaterial(image.brightness(x: x, y: y, span: sampleSpan), at: x, y) { frameHits += 1 }
+                            frameTotal += 1
+                        }
+                    }
+                    let frameScore = Double(frameHits) / Double(frameTotal)
+                    guard !validationGates.requireOuterFrameContinuity || frameScore >= 0.76 else {
+                        recordRejection("outer frame continuity \(Int((frameScore * 100).rounded()))%", .outerFrameDiscontinuous, priority: 2)
+                        continue
+                    }
+                    physicalSignatureSeen = true
+
+                    let gridMarkerQuietPoints: [(Double, Double)] = [
+                        point(marker, xInset: (kind.x + 1.25) * horizontalModule, yInset: (kind.y + 0.5) * verticalModule),
+                        point(marker, xInset: (kind.x + 0.5) * horizontalModule, yInset: (kind.y + 1.25) * verticalModule),
+                        point(marker, xInset: (kind.x + 1.25) * horizontalModule, yInset: (kind.y + 1.25) * verticalModule),
+                    ]
+                    // The three immediate M/2 samples are geometric evidence, not a tolerance
+                    // bucket. Letting one slip through is exactly how a 3×6 lattice can imitate a
+                    // real 2×6 marker in a smooth raster.
+                    let markerQuietBandIsClear = gridMarkerQuietPoints.allSatisfy {
+                        !isMaterial(image.brightness(x: $0.0, y: $0.1, span: sampleSpan), at: $0.0, $0.1)
+                    }
+                    guard !validationGates.requireMarkerQuietBand || markerQuietBandIsClear else {
+                        recordRejection("marker-to-module M/2 background band missing", .markerQuietBandMissing, priority: 3)
+                        continue
+                    }
+                    var quietPoints = gridMarkerQuietPoints
+                    for row in 0..<rows {
+                        for column in 0..<columns where row != markerRow || column != markerColumn {
+                            let centerX = (Double(column) + 1 + kind.x) * horizontalModule
+                            let centerY = (Double(row) + 1 + kind.y) * verticalModule
+                            if column == 0 { quietPoints.append(((kind.x + 0.25) * horizontalModule, centerY)) }
+                            if column == columns - 1 { quietPoints.append((width - (kind.x + 0.25) * horizontalModule, centerY)) }
+                            if row == 0 { quietPoints.append((centerX, (kind.y + 0.25) * verticalModule)) }
+                            if row == rows - 1 { quietPoints.append((centerX, height - (kind.y + 0.25) * verticalModule)) }
+                        }
+                    }
+                    let quietHits = quietPoints.filter {
+                        !isMaterial(image.brightness(x: $0.0, y: $0.1, span: sampleSpan), at: $0.0, $0.1)
+                    }.count
+                    let quietScore = Double(quietHits) / Double(quietPoints.count)
+                    guard !validationGates.requireModuleQuietBands || quietScore >= 0.84 else {
+                        recordRejection("M/2 background band missing \(Int((quietScore * 100).rounded()))%", .moduleQuietBandMissing, priority: 3)
+                        continue
+                    }
+
+                    var sampled: [[Open3DPC.Cell]] = []
+                    var confidences: [Open3DPCVisualMetrics.CellConfidence] = []
+                    var lowestConfidence = 1.0
+                    for row in 0..<rows {
+                        var values: [Open3DPC.Cell] = []
+                        for column in 0..<columns {
+                            if row == markerRow, column == markerColumn {
+                                values.append(.orientation)
+                                continue
+                            }
+                            let fraction = materialFraction(
+                                centerX: (Double(column) + 1 + kind.x) * horizontalModule,
+                                centerY: (Double(row) + 1 + kind.y) * verticalModule,
+                                xRadius: horizontalModule * 0.30,
+                                yRadius: verticalModule * 0.30,
+                                span: sampleSpan
+                            )
+                            let confidence = abs(fraction - 0.5) * 2
+                            confidences.append(.init(row: row, column: column, confidence: confidence))
+                            lowestConfidence = min(lowestConfidence, confidence)
+                            values.append(fraction >= 0.5 ? .one : .zero)
+                        }
+                        sampled.append(values)
+                    }
+                    guard lowestConfidence >= 0.30 else {
+                        recordRejection("ambiguous cell confidence \(Int((lowestConfidence * 100).rounded()))%", .ambiguousCellConfidence, priority: 4)
+                        continue
+                    }
+                    let structuralScore = 0.45 * frameScore + 0.25 * markerScore + 0.20 * quietScore + 0.10 * lowestConfidence
+                    candidates.append(SampledMatrix(
+                        matrix: Open3DPC.Matrix(rows: sampled),
+                        rows: rows,
+                        columns: columns,
+                        module: min(horizontalModule, verticalModule),
+                        edgeMaterialFraction: frameScore,
+                        horizontalModule: horizontalModule,
+                        verticalModule: verticalModule,
+                        markerScore: markerScore,
+                        quietBandScore: quietScore,
+                        lowestCellConfidence: lowestConfidence,
+                        scaleError: hintedErrors[geometry] ?? scaleError(geometry),
+                        edgeMeasured: edgeMeasured || shapes != nil,
+                        diagnostics: StructuralDiagnostics(
+                            interiorBackgroundScore: interiorBackground,
+                            horizontalFrameThickness: horizontalThickness,
+                            verticalFrameThickness: verticalThickness,
+                            moduleAspectRatio: moduleAspectRatio,
+                            markerCornerScore: markerScore,
+                            attachedMarker: attachedMarker(
+                                for: measuredMarker ?? marker,
+                                horizontalModule: measuredMarker == nil ? horizontalModule : measuredMx,
+                                verticalModule: measuredMarker == nil ? verticalModule : measuredMy,
+                                score: measuredMarkerScore ?? markerScore,
+                                imageWidth: width,
+                                imageHeight: height,
+                                samplingSpace: samplingSpace
+                            )
+                        ),
+                        cellConfidences: confidences,
+                        structuralScore: structuralScore,
+                        samplingGrid: .init(
+                            canvasSize: samplingSpace.canvasSize,
+                            outerFrame: samplingSpace.outerFrame,
+                            geometry: geometry,
+                            horizontalModule: horizontalModule,
+                            verticalModule: verticalModule
+                        ),
+                        kind: kind,
+                        opening: CGRect(
+                            x: samplingSpace.outerFrame.minX + leftThickness, y: samplingSpace.outerFrame.minY + topThickness,
+                            width: openWidth, height: openHeight
+                        ),
+                        measuredModule: CGSize(width: measuredMx, height: measuredMy)
+                    ))
+                }
             }
         }
         let ranked = candidates.sorted { $0.structuralScore > $1.structuralScore }
@@ -1919,7 +2082,7 @@ final class Open3DPCFrameDecoder {
         // all. With one survivor there is nothing to compare, so the defence has to be an absolute
         // test on the winner rather than a comparative one.
         if let runnerUp = ranked.dropFirst().first,
-           (runnerUp.rows != best.rows || runnerUp.columns != best.columns),
+           (runnerUp.rows != best.rows || runnerUp.columns != best.columns || runnerUp.kind != best.kind),
            best.structuralScore - runnerUp.structuralScore < 0.06 {
             let separation = best.lowestCellConfidence - runnerUp.lowestCellConfidence
             if separation < Self.cellConfidenceTieBreak {
@@ -1968,7 +2131,7 @@ final class Open3DPCFrameDecoder {
                 sampleMilliseconds: sampleMilliseconds
             )
         }
-        switch Open3DPC.validate(sampled.matrix) {
+        switch Open3DPC.validate(sampled.matrix, frame: sampled.kind) {
         case .success(let value):
             return .init(
                 id: fixture.id,
@@ -2046,28 +2209,33 @@ final class Open3DPCFrameDecoder {
         // means 3% of that side at every aspect ratio instead of 3% of whichever side it fell on.
         let steps = 36
         let limit = 0.45
-        let runs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map { origin -> Double in
-            var lastMaterial = 0.0
-            var backgroundRun = 0
-            for index in 1...steps {
-                let distance = limit * Double(index) / Double(steps)
-                let u = origin.0 == 0 ? distance * uScale : 1 - distance * uScale
-                let v = origin.1 == 0 ? distance * vScale : 1 - distance * vScale
-                if isMaterial(luma.brightness(atImagePoint: point(u: u, v: v))) {
-                    lastMaterial = distance
-                    backgroundRun = 0
-                } else {
-                    backgroundRun += 1
-                    if backgroundRun >= 2 { break }
+        var straight: [Double] = []
+        for path in CornerPath.all {
+            let runs = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map { origin -> Double in
+                var lastMaterial = 0.0
+                var backgroundRun = 0
+                for index in 1...steps {
+                    let distance = limit * Double(index) / Double(steps)
+                    let u = origin.0 == 0 ? distance * uScale * path.u : 1 - distance * uScale * path.u
+                    let v = origin.1 == 0 ? distance * vScale * path.v : 1 - distance * vScale * path.v
+                    if isMaterial(luma.brightness(atImagePoint: point(u: u, v: v))) {
+                        lastMaterial = distance
+                        backgroundRun = 0
+                    } else {
+                        backgroundRun += 1
+                        if backgroundRun >= 2 { break }
+                    }
                 }
+                return lastMaterial
             }
-            return lastMaterial
-        }
 
-        // Longest against second longest, so the step has to be unique rather than merely present.
-        // Sorted for the verdict only; `runs` goes back in the order it was walked.
-        let sorted = runs.sorted()
-        return (runs, sorted[3] >= 0.03 && sorted[3] >= sorted[2] * 1.6)
+            // Longest against second longest, so the step has to be unique rather than merely present.
+            // Sorted for the verdict only; `runs` goes back in the order it was walked.
+            let sorted = runs.sorted()
+            if sorted[3] >= 0.03, sorted[3] >= sorted[2] * path.lead { return (runs, true) }
+            if straight.isEmpty { straight = runs }
+        }
+        return (straight, false)
     }
 
     private func oppositeInteriorMaterial(

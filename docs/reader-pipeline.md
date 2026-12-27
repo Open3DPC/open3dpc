@@ -51,6 +51,10 @@ estimate of `M`. It is the cheapest strong evidence that a rectangle is one of
 ours, and it holds whether the detector found the outer contour or the inner
 opening.
 
+*On a two-sided frame* (v3) a plain corner beside a thick side runs `M` inwards along the diagonal and the
+feature's `1.5M`, too close to tell. So the step is looked for along two more paths, twice as fast across
+one side as along the other, where the runs are `0.5M` and `M`; there 1.4× is enough.
+
 *Why here:* everything below costs a second detection pass and a perspective
 render per candidate.
 
@@ -98,6 +102,12 @@ considered. Enumerating lets the ring search step inward.
 and nearly as long. But it stops at the `M/2` gap, and a frame side reaches its neighbours. A ring keeps
 its place only if at least seven of its eight side ends are material where that gap would be.
 
+*Two turns.* The ring is looked for by the rules of a frame of one thickness first. Only if that ring gives no
+code do the rules for a two-sided frame get their turn: the skewed corner paths, and a thick pair held to the
+thickness limit at half its width. *Why not both at once:* a full dark row is `M` thick, just as a thick side is.
+With one set of rules for both, 8 of 1355 ordinary codes that used to read on exact rasters were lost to a ring
+made of cells; in two turns, none.
+
 *Why whole edges:* isolated modules, glyph strokes and a filled rectangle cannot
 score a four-sided ring with an opposite-color interior.
 
@@ -124,6 +134,16 @@ out short. When the feature cannot be measured, the module falls back to them.
 *Why it matters:* a row of dark cells from edge to edge has no borders to count, so its length comes
 from the module. A short module made such a code longer: under glare `2×11` read as `2×13` and `3×7`
 as `3×9`, and a short CRC let one in four or eight of those through.
+
+**Which frame it is.** A frame has one thickness, or, in v3, a pair of sides `M` thick: left and right, or, on a
+quarter turn or from behind, the ends. Where the two measured thicknesses differ by 1.2× or more, the two-sided
+frame is tried beside the ordinary one, each with its own module. What decides is the difference of the two
+thicknesses in modules, each measured along its own axis: 0 or half a module, with the line at a quarter.
+Perspective cannot change it, and glare thins both alike. The checksum has no say in it.
+
+**A thick side cut short.** A quadrilateral found on the opening of a code takes in a part of the frame that is
+as wide on all sides, so a two-sided frame looks ordinary. The picture around it settles this: at `0.7M` out
+from the opening an ordinary side has ended and a thick one has not; at `1.25M` both have.
 
 ## 8. Geometry hypotheses
 
@@ -154,7 +174,8 @@ as nothing.
 
 ## 9. Per-hypothesis scoring
 
-For each candidate geometry the module is `width / (W + 2)` exactly, derived from
+For each candidate geometry the module is `width / (W + 2)` exactly (`W + 3` across the thick sides of a
+two-sided frame), derived from
 the committed lattice rather than from any earlier estimate. Then:
 
 - outer-frame continuity, required at ≥ 0.76
@@ -198,6 +219,10 @@ the module is only the frame's thickness, the tie stays a tie: glare moves that 
 ## 11. Protocol validation
 
 Orientation normalization, then CRC, then the terminator.
+
+A two-sided code is turned until the feature is top left, like any other. If its thick sides are then the left
+and right ones, it is seen from the front; if they are the ends, from behind, and rows and columns change
+places before the CRC.
 
 *Why it is last:* **CRC never influences registration.** No cell is ever moved,
 and no lattice is ever preferred, because doing so produced a checksum that
@@ -259,6 +284,12 @@ all ten at 7 of 7.
 - **Two-row codes can be misread.** Their checksum has two bits. On 448 synthetic pictures of `2 × 9` the Swift
   reader took two for `2 × 11`; on four lab pictures (two pairs of the same two) the JavaScript reader took
   `2 × 6` for `2 × 8`. The Kotlin reader shares its method and was not run on them.
+- **An ordinary code seen from behind** is another matrix. The checksum refuses most, not all: of 1901 random
+  codes in a mirror the JavaScript reader took 39 for another code. The two-sided frame of v3 is for this: on the
+  same pictures no two-sided code read wrongly from either side.
+- **Two-sided codes** were tested on drawn pictures only. The JavaScript reader read 87 % of 1901 random ones
+  from the front and 90 % from behind, tilted up to 25 degrees, a third of them under glare; ordinary codes on
+  the same pictures, 86 %.
 - **An all-zero payload** leaves few dark cells: 14 zero bits on `4 × 6` are refused.
 
 Test every code you are about to print in quantity.

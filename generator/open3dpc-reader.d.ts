@@ -1,5 +1,7 @@
-// Types for open3dpc-reader.js: the Open3DPC v2 reader for the browser and Node. The module itself is plain JavaScript.
+// Types for open3dpc-reader.js: the Open3DPC v2 and v3 reader for the browser and Node. The module itself is plain JavaScript.
 // Copyright 2026 Roman Simonov. Licensed under the Apache License, Version 2.0.
+
+import type { ThickSides } from './open3dpc.js';
 
 export interface Point {
   x: number;
@@ -47,6 +49,10 @@ export interface Reading {
   value: bigint | null;
   rows: number;
   columns: number;
+  /** The code has the two-sided frame of v3. */
+  twoSided: boolean;
+  /** A two-sided code seen from behind; the payload is the right one. */
+  mirrored: boolean;
   /** The outside of the code's frame, in image pixels. */
   corners: Point[];
   /** The same code keeps its track from frame to frame. */
@@ -58,6 +64,8 @@ export interface ReaderOptions {
   payloadLengths?: Iterable<number> | null;
   /** Shapes this session accepts, as `[rows, columns]`. Default: any. */
   geometries?: ReadonlyArray<readonly [number, number]> | null;
+  /** Accept only codes with the two-sided frame of v3, whose mirror image is never misread. Default: false. */
+  requireTwoSided?: boolean;
 }
 
 /** Everything that looked like a code in a frame, with the stage it reached. */
@@ -68,6 +76,8 @@ export interface Observation {
   bits?: string;
   rows?: number;
   columns?: number;
+  twoSided?: boolean;
+  mirrored?: boolean;
   trackId?: number;
 }
 
@@ -95,9 +105,9 @@ export class Open3DPCStabilizer {
 }
 
 /** The payload of a sampled matrix, rows of `0`, `1` and one `O`, in any of four rotations. */
-export function validate(matrix: string[]):
-  | { stage: 'validated'; bits: string; rows: number; columns: number }
+export function validate(matrix: string[], thick?: ThickSides):
+  | { stage: 'validated'; bits: string; rows: number; columns: number; twoSided: boolean; mirrored: boolean }
   | { stage: Exclude<Stage, 'validated'> };
 
 /** The verdict on one picture that is already the code and nothing else. */
-export function analyzeRaster(raster: Raster): { stage: Stage; bits?: string; rows?: number; columns?: number; detail?: string };
+export function analyzeRaster(raster: Raster): { stage: Stage; bits?: string; rows?: number; columns?: number; twoSided?: boolean; mirrored?: boolean; detail?: string };

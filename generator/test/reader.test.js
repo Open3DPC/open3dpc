@@ -72,8 +72,9 @@ class Grey {
 }
 
 /** A code on a margin, in module pixels, optionally inverted. */
-function drawn(payload, h, w, { scale = 20, margin = 1.2, invert = false } = {}) {
-  const code = raster(encode(payload, h, w), { scale });
+function drawn(payload, h, w, { scale = 20, margin = 1.2, invert = false, twoSided = false, mirrored = false } = {}) {
+  const code = raster(encode(payload, h, w, { twoSided }), { scale });
+  if (mirrored) for (let y = 0; y < code.height; y++) code.pixels.subarray(y * code.width, (y + 1) * code.width).reverse();
   const pad = Math.round(margin * scale);
   const width = code.width + 2 * pad;
   const height = code.height + 2 * pad;
@@ -83,18 +84,31 @@ function drawn(payload, h, w, { scale = 20, margin = 1.2, invert = false } = {})
 }
 const upright = ({ width, height, pixels }) => new Raster(Uint8ClampedArray.from({ length: pixels.length * 4 }, (_, i) => (i % 4 === 3 ? 255 : pixels[i >> 2])), width, height);
 
-const fixtures = JSON.parse(readFileSync(`${directory}manifest.json`)).map((f) => {
+const fixturesOf = (manifest) => JSON.parse(readFileSync(`${directory}${manifest}`)).map((f) => {
   const data = readFileSync(directory + f.file);
   const header = /^P5\n(\d+) (\d+)\n255\n/.exec(data.subarray(0, 40).toString('latin1'));
   return { ...f, image: new Grey(Number(header[1]), Number(header[2]), new Uint8Array(data.subarray(header[0].length))) };
 });
+const fixtures = fixturesOf('manifest.json');
 const fixture = (name) => fixtures.find((f) => f.file === `${name}.pgm`).image;
+
+/** A dark data row or column is as long as a side of the frame, and as thick as a thick one: never taken for it. */
+test('data rows are not frame sides', () => {
+  for (const [h, w] of [[4, 6], [6, 4], [3, 7], [5, 5], [4, 5]]) for (let value = 1; value < 10000; value += 74) {
+    const bits = bitsFromInteger(value, 14);
+    const code = raster(encode(bits, h, w), { scale: 24 });
+    const [pad, width, height] = [12, code.width + 24, code.height + 24];
+    const pixels = new Uint8ClampedArray(width * height * 4).fill(255);
+    code.pixels.forEach((grey, i) => pixels.fill(grey, ((Math.floor(i / code.width) + pad) * width + (i % code.width) + pad) * 4, ((Math.floor(i / code.width) + pad) * width + (i % code.width) + pad) * 4 + 3));
+    assert.equal(analyzeRaster(new Raster(pixels, width, height)).bits, bits, `${value} on ${h}x${w}`);
+  }
+});
 
 test('every vector matrix validates in four rotations', () => {
   for (const { id, matrixRows, payload, h, w } of vectors) {
     let rows = matrixRows;
     for (let turn = 0; turn < 4; turn++) {
-      assert.deepEqual(validate(rows), { stage: 'validated', bits: payload, rows: h, columns: w }, `${id} turn ${turn}`);
+      assert.deepEqual(validate(rows), { stage: 'validated', bits: payload, rows: h, columns: w, twoSided: false, mirrored: false }, `${id} turn ${turn}`);
       rows = Array.from(rows[0], (_, c) => rows.map((row) => row[c]).reverse().join(''));
     }
   }
@@ -113,6 +127,61 @@ test('generated pictures read at seven angles and four turns, never wrongly', ()
       }
       if (f.h > 2) assert.ok(read >= 4, `${f.file} turn ${turn * 90}: ${read} of 7`);
     }
+  }
+});
+
+test('two-sided pictures read from the front and from behind, at seven angles and four turns', () => {
+  const pictures = fixturesOf('manifest-v3.json');
+  assert.equal(pictures.length, 10);
+  for (const f of pictures) {
+    let { image } = f;
+    let read = 0;
+    for (let turn = 0; turn < 4; turn++, image = image.quarter()) for (const roll of [0, 3, 5, 8, 12, 20, 33]) {
+      const found = new Open3DPCReader({ requireTwoSided: true }).read(image.posed({ roll }).frame());
+      for (const { bits, rows, columns, twoSided, mirrored } of found) assert.deepEqual([bits, rows, columns, twoSided, mirrored], [f.payload, f.h, f.w, true, f.mirrored], `${f.file} ${turn * 90}+${roll}`);
+      read += found.length;
+    }
+    assert.ok(read >= 26, `${f.file}: ${read} of 28`);
+  }
+});
+
+test('two-sided codes read in perspective from either side, dark on light and light on dark', () => {
+  let read = 0;
+  let total = 0;
+  for (const [pose, invert] of [[{}, false], [{ yaw: 20, roll: 12 }, false], [{ pitch: 30 }, false], [{ yaw: 10, roll: 200 }, true]]) for (const mirrored of [false, true]) for (let i = 0; i < 16; i++) {
+    const [h, w] = [[4, 6], [3, 5], [6, 4], [4, 4]][i % 4];
+    const payload = bitsFromInteger(17 + i * 31, 9);
+    const found = new Open3DPCReader().read(drawn(payload, h, w, { invert, twoSided: true, mirrored }).posed({ ...pose, paper: invert ? 0 : 255 }).frame());
+    for (const r of found) assert.deepEqual([r.bits, r.rows, r.columns, r.twoSided, r.mirrored], [payload, h, w, true, mirrored], JSON.stringify([pose, invert, mirrored, i]));
+    read += found.length;
+    total++;
+  }
+  assert.ok(read >= total * 0.97, `${read} of ${total}`);
+});
+
+test('a two-sided code under glare is not taken for an ordinary one, nor for a wider one', () => {
+  let read = 0;
+  let total = 0;
+  for (const [payload, h, w] of [[bitsFromInteger(9999, 14), 4, 6], ['010011011', 3, 5], ['1'.repeat(14), 3, 7]]) for (const mirrored of [false, true]) for (const scale of [6, 8, 10]) for (const [radius, lift] of [[1, 40], [2, 40], [2, 80]]) {
+    const found = new Open3DPCReader().read(drawn(payload, h, w, { scale, twoSided: true, mirrored }).glared(radius, lift).frame());
+    for (const r of found) assert.deepEqual([r.bits, r.rows, r.columns, r.twoSided, r.mirrored], [payload, h, w, true, mirrored], `${h}×${w} at ${scale}, glare ${radius}/${lift}`);
+    read += found.length;
+    total++;
+  }
+  assert.ok(read >= total * 0.8, `${read} of ${total}`);
+});
+
+test('a reader that requires two-sided codes takes no others; the corners are the outside of the thick frame', () => {
+  const payload = bitsFromInteger(4242, 14);
+  const reader = () => new Open3DPCReader({ requireTwoSided: true });
+  assert.equal(reader().read(drawn(payload, 4, 6).frame()).length, 0);
+  assert.equal(reader().read(drawn(payload, 4, 6, { twoSided: true }).frame()).length, 1);
+  for (const scale of [6, 12, 20]) {
+    const picture = drawn(payload, 4, 6, { scale, margin: 3, twoSided: true });
+    const [found] = new Open3DPCReader().read(picture.frame());
+    const pad = 3 * scale;
+    const truth = [[pad, pad], [picture.width - pad, pad], [picture.width - pad, picture.height - pad], [pad, picture.height - pad]];
+    found.corners.forEach(({ x, y }, i) => assert.ok(Math.hypot(x - truth[i][0], y - truth[i][1]) < scale * 0.9, JSON.stringify([scale, i, x, y, truth[i]])));
   }
 });
 

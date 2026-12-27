@@ -101,6 +101,12 @@ frame and tells the reader which way up the code is. Then come the payload bits,
 padding and a checksum of one to ten bits down the last column. The code holds bits and their count;
 the format has no version, type or owner field ([specification](spec/v2.md)).
 
+**V3 is mirror-resistant.** Through glass or in a mirror an ordinary code is refused, or now and then read
+as another number. A V3 code has the left and right sides of its frame twice as thick, so the reader knows
+which side it sees and reads the same number from both. It is one module wider, everything else is as in V2,
+and the readers here read both ([specification](spec/v3.md)). Update your readers before you print V3 codes:
+older ones read them badly.
+
 A phone finds the frame, straightens it, counts the rows and columns, turns the grid until the mark is in
 its corner, and checks the checksum. It reads all four turns, dark on light or light on dark, and acts
 only on a code seen in two frames ([how the readers work](docs/reader-pipeline.md)).
@@ -108,7 +114,7 @@ only on a code seen in two frames ([how the readers work](docs/reader-pipeline.m
 ## Make a code
 
 **On the web:** [open3dpc.org/make](https://open3dpc.org/make). Enter a number or bits, set your nozzle,
-the thinnest line, the code height and the plate under it, pick a shape from the gallery, and download:
+the thinnest line, the code height and the plate under it, V2 or the mirror-resistant V3, pick a shape from the gallery, and download:
 
 - **STL** of the dark code and of the light body, to load as one object with two filaments;
 - **SVG** in millimetres, and **PNG**.
@@ -124,6 +130,7 @@ const code = encode(bitsFromInteger(4242, 14), 4, 6);   // 14 bits, 4 rows × 6 
 stl(code, { materialHeight: 0.6 });                     // Uint8Array: the dark material
 backingStl(code, { plate: 1 });                         // Uint8Array: the light body under it
 svg(code, { quietZone: true });                         // exact, in millimetres
+encode(bitsFromInteger(4242, 14), 4, 6, { twoSided: true });   // V3: reads from behind too
 ```
 
 **From the command line**, with [`open3dpc-cli`](cli/) and Node.js 20.9 or later:
@@ -131,6 +138,7 @@ svg(code, { quietZone: true });                         // exact, in millimetres
 ```bash
 npm install -g open3dpc-cli
 open3dpc make 4242 --length 14 --shape 4x6   # open3dpc-4242-4x6.stl and -backing.stl
+open3dpc make 4242 --length 14 --shape 4x6 --v3   # mirror-resistant
 ```
 
 Print it in two filaments with strong contrast, and keep the quiet zone around the frame clear.
@@ -251,7 +259,7 @@ agent.
 
 | Path | What |
 |---|---|
-| [spec/](spec/) | The specification, v2, with [test vectors](spec/vectors/v2.json) and [profiles](spec/profiles.md) |
+| [spec/](spec/) | The specification, [v2](spec/v2.md) and [v3](spec/v3.md), with test vectors and [profiles](spec/profiles.md) |
 | [docs/concept.md](docs/concept.md) | What Open3DPC is, why, and the comparison with QR, Micro QR and Data Matrix |
 | [docs/reader-pipeline.md](docs/reader-pipeline.md) | How the readers work, stage by stage, and their known limits |
 | [generator/](generator/) | The generator and the scanner pages, and the JavaScript under both |
@@ -262,7 +270,8 @@ agent.
 
 ## Status
 
-The format is v2 and settled. It is used in the [Enforso](https://enforso.com) apps, where it marks
+The format is v2 and settled. v3 adds the two-sided frame to it and changes nothing else; it is new, and has
+been tested on drawn pictures only, not yet on prints. v2 is used in the [Enforso](https://enforso.com) apps, where it marks
 printed stickers; the Swift and Kotlin readers were extracted from them. Every part passes the test
 vectors, and the generator's matrix, SVG and STL match, byte for byte, the generator it was ported from.
 

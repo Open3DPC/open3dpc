@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import * as o from '../open3dpc.js';
-import { cases, directory, manifest, pgm, picture } from './fixtures.js';
+import { cases, directory, manifest, pgm, picture, twoSidedCases, twoSidedManifest } from './fixtures.js';
+import { path as v3Path, text as v3Text } from './vectors-v3.js';
 
 const json = (path) => JSON.parse(readFileSync(new URL(path, import.meta.url)));
 const vectors = json('../../spec/vectors/v2.json');
+const v3 = json('../../spec/vectors/v3.json');
 const golden = json('./reference-golden.json');
 const sha = (data) => createHash('sha256').update(data).digest('hex');
 const rotate = (rows) => Array.from({ length: rows[0].length }, (_, c) => rows.map((r) => r[c]).reverse().join(''));
@@ -40,6 +42,35 @@ test('all-zero regions match their CRC and are still not codes', () => {
     const blank = Array.from({ length: v.h }, (_, r) => (r ? '0' : 'O') + '0'.repeat(w - 1));
     assert.equal(o.decode(blank).error, 'empty_data_region');
   }
+});
+test('every v3 vector draws exactly', () => {
+  assert.equal(readFileSync(v3Path, 'utf8'), v3Text());
+  assert.ok(v3.vectors.length >= 20);
+  for (const v of v3.vectors) {
+    const code = o.encode(v.payload, v.h, v.w, { twoSided: true });
+    assert.deepEqual(code.rows, o.encode(v.payload, v.h, v.w).rows, v.id);
+    assert.deepEqual(o.darkGrid(code).map((row) => row.join('')), v.halfModuleRows, v.id);
+    // The same drawing as v2 with half a module more at the left and at the right.
+    assert.deepEqual(v.halfModuleRows, o.darkGrid(o.encode(v.payload, v.h, v.w)).map((row) => `1${row.join('')}1`), v.id);
+    const { width, height } = o.physicalSize(v.h, v.w, undefined, code);
+    assert.ok(Math.abs(width - v.physicalDimensionsMm[0]) < 1e-9 && Math.abs(height - v.physicalDimensionsMm[1]) < 1e-9, v.id);
+    assert.ok(o.svg(code).includes(`width="${width.toFixed(4)}mm" height="${height.toFixed(4)}mm"`), v.id);
+  }
+});
+test('every v3 observation reads, from the front and from behind', () => {
+  for (const { id, rows, thick, ...expected } of v3.observations) assert.deepEqual(o.decode(rows, thick), expected, id);
+  for (const { id, rows, thick, reason } of v3.rejected) assert.deepEqual(o.decode(rows, thick), { error: reason }, id);
+  assert.throws(() => o.encode('10', 1, 5, { twoSided: true }), RangeError);
+});
+test('the mirror image of an ordinary code can pass; of a two-sided one it is the code', () => {
+  let passed = 0;
+  for (let n = 0; n < 1024; n++) {
+    const payload = o.bitsFromInteger(n, 10);
+    const seen = o.mirrorPayload(o.encode(payload, 4, 4));
+    if (seen !== null && seen !== payload) passed++;
+    assert.equal(o.mirrorPayload(o.encode(payload, 4, 4, { twoSided: true })), payload);
+  }
+  assert.ok(passed > 60 && passed < 200, `${passed} of 1024`);
 });
 test('any single flipped cell is rejected', () => {
   for (const v of vectors.vectors) for (let r = 0; r < v.h; r++) for (let c = 0; c < v.w; c++) {
@@ -93,13 +124,13 @@ const volume = (mesh) => mesh.reduce((sum, [a, b, c]) => sum +
   (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6, 0) / 1e12;
 
 test('both meshes are closed, outward and fill the plate exactly once', () => {
-  for (const { payload, h, w } of cases) {
-    const code = o.encode(payload, h, w);
+  for (const { payload, h, w, twoSided } of [...cases, ...twoSidedCases]) {
+    const code = o.encode(payload, h, w, { twoSided });
     const dark = triangles(o.stl(code));
     const light = triangles(o.backingStl(code, { plate: 1 }));
     assertClosed(dark, 'dark');
     assertClosed(light, 'backing');
-    const { quietWidth, quietHeight } = o.physicalSize(h, w);
+    const { quietWidth, quietHeight } = o.physicalSize(h, w, undefined, code);
     const cells = o.darkGrid(code).flat().filter(Boolean).length;
     assert.ok(Math.abs(volume(dark) - cells * 0.64 * 0.6) < 1e-3);
     assert.ok(Math.abs(volume(dark) + volume(light) - quietWidth * quietHeight * 1.6) < 1e-3);
@@ -121,11 +152,22 @@ test('the STL seen from above is the code', () => {
     assert.equal(o.decode(seen).payload, payload);
   }
 });
+test('the SVG of a two-sided code is its drawing', () => {
+  const code = o.encode('10011100001111', 4, 6, { twoSided: true });
+  const grid = o.darkGrid(code);
+  const seen = grid.map((row) => row.map(() => 0));
+  for (const [, x, y, width, height, fill] of o.svg(code).matchAll(/<rect x="([\d.]+)" y="([\d.]+)" width="([\d.]+)" height="([\d.]+)" fill="(#\w+)"/g)) {
+    const [c0, r0, columns, rows] = [x, y, width, height].map((v) => Math.round(v / 0.8));
+    for (let r = r0; r < r0 + rows; r++) for (let c = c0; c < c0 + columns; c++) seen[r][c] = fill === '#111111' ? 1 : 0;
+  }
+  assert.deepEqual(seen, grid);
+});
 test('the quiet-zone SVG is one module larger each way', () => {
   const code = o.encode('10011100001111', 4, 6);
   assert.match(o.svg(code, { quietZone: true }), /width="14\.4000mm" height="11\.2000mm" viewBox="-0\.8000 -0\.8000 14\.4000 11\.2000"/);
 });
 test('the reader fixtures are what the generator draws', () => {
   assert.equal(readFileSync(`${directory}manifest.json`, 'utf8'), manifest());
-  for (const item of cases) assert.equal(sha(readFileSync(`${directory}${item.name}.pgm`)), sha(pgm(picture(item))), item.name);
+  assert.equal(readFileSync(`${directory}manifest-v3.json`, 'utf8'), twoSidedManifest());
+  for (const item of [...cases, ...twoSidedCases]) assert.equal(sha(readFileSync(`${directory}${item.name}.pgm`)), sha(pgm(picture(item))), item.name);
 });

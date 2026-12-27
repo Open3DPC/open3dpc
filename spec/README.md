@@ -7,10 +7,13 @@ Open3D Print Code (Open3DPC) is a compact binary visual code for two-color
 | Document | Status | Purpose |
 |---|---|---|
 | [v2.md](v2.md) | Normative | Physical geometry, quiet zone, bit layout, terminator, CRC, rendering, export, scanner contract |
+| [v3.md](v3.md) | Normative | v2 with an optional two-sided frame: mirror-resistant, a code that reads from behind too |
 | [profiles.md](profiles.md) | Normative | Application layer: the payload length as a namespace, dispatch rules |
 | [vectors/v2.json](vectors/v2.json) | Normative test data | Generator and scanner conformance vectors |
+| [vectors/v3.json](vectors/v3.json) | Normative test data | The same for two-sided codes, from the front and from behind |
 
-`v2.md` is the source of truth for the physical format. An application profile
+`v2.md` is the source of truth for the physical format, and `v3.md` for what it adds. Every v2 code is a
+valid v3 code. An application profile
 MUST NOT change any of its geometry, traversal, terminator, padding or CRC
 rules, and MUST NOT decide anything by geometry.
 
@@ -33,6 +36,8 @@ registered, or that a value of that length is valid.
   carries.
 - **orientation feature**: an `M × M` dark square connected to the outer frame,
   which establishes the normalized top-left corner.
+- **two-sided frame**: the frame of v3 whose left and right sides are `M` thick, not `M/2`; it tells a code
+  from its mirror image.
 - **quiet zone**: the band of contrasting background, at least `M/2` wide,
   around the frame. It belongs to the object, not to the code's stated size.
 - **full polynomial**: a CRC polynomial integer that explicitly includes the

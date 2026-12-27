@@ -141,6 +141,8 @@ The same steps in detail: [reader-pipeline.md](reader-pipeline.md).
   are close in tone, such as white on pink, may not read.
 - A code needs its quiet zone: at least half a module of contrasting background on
   every side. A light code on a light body can merge with it.
+- An ordinary code reads from the front. Through glass or in a mirror it is refused, or now and then read as
+  another code. The mirror-resistant frame of [v3](../spec/v3.md) reads the same from both sides.
 - There is no error correction, and detection is weak on the flattest shapes.
 - A checksum cannot notice that the camera read the code *next to* the one you meant.
   Give the person a clear viewfinder and confirm what was read.

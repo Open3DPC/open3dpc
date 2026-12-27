@@ -33,7 +33,16 @@ internal class SampledMatrix(
     val scaleError: Double,
     /** Whether the measured module is the distance between two edges of one kind, which glare cannot move. */
     val edgeMeasured: Boolean,
+    val frame: FrameKind,
+    /** The opening inside the frame, in the pixels of the picture that was sampled: left, top, right, bottom. */
+    val opening: DoubleArray,
+    /** The measured module, across and down. */
+    val measuredModule: Pair<Double, Double>,
 ) {
+    /** The same cells in another frame: see `cutShort`. */
+    fun framed(frame: FrameKind) = SampledMatrix(matrix, rows, columns, edgeMaterialFraction, horizontalModule, verticalModule, markerScore, quietBandScore,
+        lowestCellConfidence, diagnostics, structuralScore, scaleError, edgeMeasured, frame, opening, measuredModule)
+
     val detail get() = "grid $rows×$columns · Mx/My ${format1(horizontalModule)}/${format1(verticalModule)} px · frame ${swiftRound(edgeMaterialFraction * 100).toInt()}%"
 }
 
@@ -43,6 +52,9 @@ internal class SamplingResult(
     val reason: Open3DPCRejection = Open3DPCRejection.None,
     val diagnostics: StructuralDiagnostics? = null,
     val hasPhysicalSignature: Boolean = false,
+    /** Where in the picture the refined crop starts, when that crop was sampled. */
+    val cropX: Int = 0,
+    val cropY: Int = 0,
 )
 
 /** What `analyzeFixture` reports: the physical verdict on a raster that is already registered. */
@@ -69,6 +81,10 @@ internal object LatticeSampler {
     /** Glare only thins material, so a module measured from a run of it is short, never long: the range allowed. */
     private const val HINTED_RUN_LOWER = 0.9
     private const val HINTED_RUN_UPPER = 1.6
+    /** With no module to measure against, a ratio of the two thicknesses above this is not a frame of one thickness. */
+    private const val THIN_RATIO_LIMIT = 1.6
+    /** The thicknesses differ by half a module or not at all, and glare takes the same off both: halfway between. */
+    private const val THICK_TOLERANCE = 0.25
 
     /** `analyzeFixture`. */
     fun analyze(raster: Raster, gates: Open3DPCGates = Open3DPCGates.Strict): RasterOutcome {
@@ -77,7 +93,7 @@ internal object LatticeSampler {
             if (sampling.reason == Open3DPCRejection.AmbiguousCellConfidence) Open3DPCStage.AmbiguousCell else Open3DPCStage.Sampling,
             null, null, null, sampling.rejection, sampling.reason,
         )
-        return when (val verdict = validatePhysical(sampled.matrix)) {
+        return when (val verdict = validatePhysical(sampled.matrix, sampled.frame)) {
             is PhysicalVerdict.Valid -> RasterOutcome(Open3DPCStage.Validated, verdict.height, verdict.width, verdict.payload, sampled.detail, Open3DPCRejection.None)
             PhysicalVerdict.InvalidGeometry -> RasterOutcome(Open3DPCStage.Geometry, null, null, null, sampled.detail, Open3DPCRejection.None)
             PhysicalVerdict.InvalidOrientation -> RasterOutcome(Open3DPCStage.Orientation, null, null, null, sampled.detail, Open3DPCRejection.None)
@@ -104,10 +120,15 @@ internal object LatticeSampler {
 
     private fun sampledMatrices(image: Raster, gates: Open3DPCGates): SamplingResult {
         val raw = sampledMatricesCore(image, gates)
-        val refined = refinedOuterFrame(image) ?: return raw
-        val registered = sampledMatricesCore(refined, gates)
-        if ((registered.hasPhysicalSignature || !raw.hasPhysicalSignature) && registered.diagnostics?.horizontalFrameThickness != null) return registered
-        return raw
+        var best: SamplingResult? = null
+        for ((refined, cropX, cropY) in refinedOuterFrames(image)) {
+            val result = sampledMatricesCore(refined, gates)
+            if (result.diagnostics?.horizontalFrameThickness == null) continue
+            val registered = SamplingResult(result.matrices, result.rejection, result.reason, result.diagnostics, result.hasPhysicalSignature, cropX, cropY)
+            if (registered.matrices.isNotEmpty()) { best = registered; break }
+            if (best == null || (registered.hasPhysicalSignature && !best.hasPhysicalSignature)) best = registered
+        }
+        return if (best != null && (best.hasPhysicalSignature || !raw.hasPhysicalSignature)) best else raw
     }
 
     private fun median(values: List<Double>): Double? = if (values.isEmpty()) null else values.sorted()[values.size / 2]
@@ -119,15 +140,15 @@ internal object LatticeSampler {
     }
 
     /** `refinedOuterFrame`: the material ring inside the proposal's neighbourhood, innermost sound ring first. */
-    private fun refinedOuterFrame(image: Raster): Raster? {
+    private fun refinedOuterFrames(image: Raster): List<Triple<Raster, Int, Int>> {
         val width = image.width.toDouble()
         val height = image.height.toDouble()
         val shortestSide = min(width, height)
-        if (shortestSide < 24) return null
+        if (shortestSide < 24) return emptyList()
         val probeSpan = max(1.0, shortestSide / 220)
         val samples = 15
         val field = ThresholdField(image, probeSpan)
-        if (field.contrast < 28) return null
+        if (field.contrast < 28) return emptyList()
 
         fun material(x: Double, y: Double, span: Double, materialIsLight: Boolean, minimumHalf: Int = 1): Boolean {
             val brightness = image.brightness(x, y, span, minimumHalf)
@@ -214,7 +235,7 @@ internal object LatticeSampler {
             return count.toDouble() / 49
         }
 
-        fun hasCornerStep(ring: Ring): Boolean {
+        fun hasCornerStep(ring: Ring, paths: List<CornerPath>): Boolean {
             val x0 = ring.left.position
             val x1 = ring.right.position
             val y0 = ring.top.position
@@ -227,26 +248,28 @@ internal object LatticeSampler {
             val vScale = shortest / ringHeight
             val steps = 24
             val limit = 0.45
-            val runs = DoubleArray(4)
-            for ((corner, origin) in CORNER_ORIGINS.withIndex()) {
-                var lastMaterial = 0.0
-                var backgroundRun = 0
-                for (index in 1..steps) {
-                    val distance = limit * index / steps
-                    val u = if (origin.first == 0.0) distance * uScale else 1 - distance * uScale
-                    val v = if (origin.second == 0.0) distance * vScale else 1 - distance * vScale
-                    if (material(x0 + (x1 - x0) * u, y0 + (y1 - y0) * v, probeSpan, ring.materialIsLight)) {
-                        lastMaterial = distance
-                        backgroundRun = 0
-                    } else if (++backgroundRun >= 2) break
+            return paths.any { path ->
+                val runs = DoubleArray(4)
+                for ((corner, origin) in CORNER_ORIGINS.withIndex()) {
+                    var lastMaterial = 0.0
+                    var backgroundRun = 0
+                    for (index in 1..steps) {
+                        val distance = limit * index / steps
+                        val u = if (origin.first == 0.0) distance * uScale * path.u else 1 - distance * uScale * path.u
+                        val v = if (origin.second == 0.0) distance * vScale * path.v else 1 - distance * vScale * path.v
+                        if (material(x0 + (x1 - x0) * u, y0 + (y1 - y0) * v, probeSpan, ring.materialIsLight)) {
+                            lastMaterial = distance
+                            backgroundRun = 0
+                        } else if (++backgroundRun >= 2) break
+                    }
+                    runs[corner] = lastMaterial
                 }
-                runs[corner] = lastMaterial
+                runs.sort()
+                runs[3] >= 0.03 && runs[3] >= runs[2] * path.lead
             }
-            runs.sort()
-            return runs[3] >= 0.03 && runs[3] >= runs[2] * 1.6
         }
 
-        fun refinedFrame(ring: Ring): Raster? {
+        fun refinedFrame(ring: Ring, thick: Boolean): Triple<Raster, Int, Int>? {
             val crossX = ring.left.position / width to ring.right.position / width
             val crossY = ring.top.position / height to ring.bottom.position / height
             val leftThickness = materialRun(ring.left, true, ring.materialIsLight, crossY.first, crossY.second) ?: return null
@@ -257,7 +280,11 @@ internal object LatticeSampler {
             val outerHeight = ring.bottom.position - ring.top.position + (topThickness + bottomThickness) / 2
             val maximumThinFrame = min(outerWidth, outerHeight) * 0.18
             val maximumThicknessDisparity = 0.55
-            if (maxOf(leftThickness, rightThickness, max(topThickness, bottomThickness)) > maximumThinFrame ||
+            // The thick pair of a two-sided frame is held to the limit at half its thickness.
+            val thickSides = thick && min(leftThickness, rightThickness) > max(topThickness, bottomThickness) * 1.5
+            val thickEnds = thick && min(topThickness, bottomThickness) > max(leftThickness, rightThickness) * 1.5
+            if (max(leftThickness, rightThickness) / (if (thickSides) 2 else 1) > maximumThinFrame ||
+                max(topThickness, bottomThickness) / (if (thickEnds) 2 else 1) > maximumThinFrame ||
                 abs(leftThickness - rightThickness) / max(leftThickness, rightThickness) > maximumThicknessDisparity ||
                 abs(topThickness - bottomThickness) / max(topThickness, bottomThickness) > maximumThicknessDisparity) return null
             // A row of data cells can score as a side of the ring. Only a frame side reaches its neighbours:
@@ -268,15 +295,17 @@ internal object LatticeSampler {
                 l to u + topThickness, l to d - bottomThickness, r to u + topThickness, r to d - bottomThickness,
             )
             if (sideEnds.count { (x, y) -> material(x, y, probeSpan, ring.materialIsLight) } < 7) return null
+            val across = if (thickSides) 0.70 else 0.90
+            val down = if (thickEnds) 0.70 else 0.90
             var backgrounds = 0
             var total = 0
             for (fraction in doubleArrayOf(0.22, 0.36, 0.50, 0.64, 0.78)) {
                 val x = ring.left.position + (ring.right.position - ring.left.position) * fraction
                 val y = ring.top.position + (ring.bottom.position - ring.top.position) * fraction
-                if (!material(ring.left.position + leftThickness * 0.90, y, probeSpan, ring.materialIsLight)) backgrounds++
-                if (!material(ring.right.position - rightThickness * 0.90, y, probeSpan, ring.materialIsLight)) backgrounds++
-                if (!material(x, ring.top.position + topThickness * 0.90, probeSpan, ring.materialIsLight)) backgrounds++
-                if (!material(x, ring.bottom.position - bottomThickness * 0.90, probeSpan, ring.materialIsLight)) backgrounds++
+                if (!material(ring.left.position + leftThickness * across, y, probeSpan, ring.materialIsLight)) backgrounds++
+                if (!material(ring.right.position - rightThickness * across, y, probeSpan, ring.materialIsLight)) backgrounds++
+                if (!material(x, ring.top.position + topThickness * down, probeSpan, ring.materialIsLight)) backgrounds++
+                if (!material(x, ring.bottom.position - bottomThickness * down, probeSpan, ring.materialIsLight)) backgrounds++
                 total += 4
             }
             if (backgrounds.toDouble() / total < 0.65) return null
@@ -290,10 +319,10 @@ internal object LatticeSampler {
             val frameWidth = ceil(maxX) - frameLeft
             val frameHeight = ceil(maxY) - frameTop
             if (frameWidth < 16 || frameHeight < 16 || !(frameWidth < width * 0.98 || frameHeight < height * 0.98)) return null
-            return image.cropped(frameLeft, frameTop, frameLeft + frameWidth, frameTop + frameHeight)
+            return image.cropped(frameLeft, frameTop, frameLeft + frameWidth, frameTop + frameHeight)?.let { Triple(it, frameLeft.toInt(), frameTop.toInt()) }
         }
 
-        val candidateRings = ArrayList<Ring>()
+        val candidateRings = ArrayList<Pair<Ring, Boolean>>()
         for (materialIsLight in booleanArrayOf(false, true)) {
             val lefts = candidateLines(0.0, 0.35, true, materialIsLight, true)
             val rights = candidateLines(0.65, 1.0, true, materialIsLight, false)
@@ -314,13 +343,18 @@ internal object LatticeSampler {
                     val interior = oppositeInteriorScore(Ring(scoredLeft, scoredRight, scoredTop, scoredBottom, materialIsLight, 0.0))
                     val ring = Ring(scoredLeft, scoredRight, scoredTop, scoredBottom, materialIsLight, interior)
                     if (ring.score < 0.80 || interior < 0.12) continue
-                    if (!hasCornerStep(ring)) continue
-                    candidateRings += ring
+                    val straight = hasCornerStep(ring, CornerPath.STRAIGHT)
+                    if (!straight && !hasCornerStep(ring, CornerPath.SKEWED)) continue
+                    candidateRings += ring to straight
                 }
             }
         }
-        for (ring in candidateRings.sortedBy { it.area }) refinedFrame(ring)?.let { return it }
-        return null
+        // The rules of a frame of one thickness first: the wider ones let a dark row of cells pass for a side, now
+        // and then, so they get a turn of their own, for a two-sided frame.
+        candidateRings.sortBy { it.first.area }
+        return listOf(false, true).mapNotNull { thick ->
+            candidateRings.firstNotNullOfOrNull { (ring, straight) -> if (thick || straight) refinedFrame(ring, thick) else null }
+        }.distinctBy { (raster, x, y) -> listOf(x, y, raster.width, raster.height) }
     }
 
     private class Corner(val id: Int, val xDirection: Double, val yDirection: Double)
@@ -468,239 +502,252 @@ internal object LatticeSampler {
                 abs(topThickness - bottomThickness) / verticalThickness <= 0.25
             if (gates.requireConsistentFrameThickness && !frameThicknessIsConsistent) { thicknessRejected(); continue }
 
-            var measuredMx = horizontalThickness * 2
-            var measuredMy = verticalThickness * 2
-            var edgeMeasured = false
-            val squareModuleAspectLimit = 1.12
-            val moduleAgreementTolerance = 0.20
-            val measuredModuleAspectRatio = max(measuredMx, measuredMy) / min(measuredMx, measuredMy)
-            diagnostics = StructuralDiagnostics(interiorBackground, horizontalThickness, verticalThickness, measuredModuleAspectRatio)
-            if (gates.requireSquareModules && measuredModuleAspectRatio > squareModuleAspectLimit) {
-                deepestDiagnostics = diagnostics
-                recordRejection("rectified M is not square (Mx/My ${String.format(java.util.Locale.ROOT, "%.2f", measuredModuleAspectRatio)})", Open3DPCRejection.ModulesNotSquare, 3)
-                continue
-            }
-
-            fun cornerMaterialRun(corner: Corner, alongX: Boolean, cross: Double): Double {
-                val step = max(0.5, shortestSide / 240)
-                val limit = (if (alongX) width else height) * 0.6
-                var distance = 0.0
-                var lastMaterial = 0.0
-                var backgroundRun = 0
-                while (distance <= limit) {
-                    val along = if ((if (alongX) corner.xDirection else corner.yDirection) > 0) distance else (if (alongX) width else height) - distance
-                    val x = if (alongX) along else cross
-                    val y = if (alongX) cross else along
-                    if (isMaterial(image.brightness(x, y, 0.0, 0), x, y)) {
-                        lastMaterial = distance
-                        backgroundRun = 0
-                    } else if (++backgroundRun >= 2) break
-                    distance += step
+            for (frame in FrameKind.possible(horizontalThickness, verticalThickness)) {
+                var measuredMx = horizontalThickness / frame.x
+                var measuredMy = verticalThickness / frame.y
+                var edgeMeasured = false
+                val squareModuleAspectLimit = 1.12
+                val moduleAgreementTolerance = 0.20
+                val measuredModuleAspectRatio = max(measuredMx, measuredMy) / min(measuredMx, measuredMy)
+                diagnostics = StructuralDiagnostics(interiorBackground, horizontalThickness, verticalThickness, measuredModuleAspectRatio)
+                if (gates.requireSquareModules && measuredModuleAspectRatio > squareModuleAspectLimit) {
+                    deepestDiagnostics = diagnostics
+                    recordRejection("rectified M is not square (Mx/My ${String.format(java.util.Locale.ROOT, "%.2f", measuredModuleAspectRatio)})", Open3DPCRejection.ModulesNotSquare, 3)
+                    continue
                 }
-                return lastMaterial
-            }
-            val blockX = DoubleArray(4)
-            val blockY = DoubleArray(4)
-            for ((index, corner) in CORNERS.withIndex()) {
-                val crossY = if (corner.yDirection > 0) measuredMy else height - measuredMy
-                val crossX = if (corner.xDirection > 0) measuredMx else width - measuredMx
-                blockX[index] = cornerMaterialRun(corner, true, crossY)
-                blockY[index] = cornerMaterialRun(corner, false, crossX)
-            }
-            var best = 0
-            for (index in 1 until 4) if (min(blockX[best], blockY[best]) < min(blockX[index], blockY[index])) best = index
-            val medianOther = (0 until 4).filter { it != best }.map { min(blockX[it], blockY[it]) }.sorted()[1]
-            val blockMx = blockX[best] / 1.5
-            val blockMy = blockY[best] / 1.5
-            if (min(blockX[best], blockY[best]) >= medianOther * 1.8 &&
-                blockMx / measuredMx > 0.55 && blockMx / measuredMx < 1.9 &&
-                blockMy / measuredMy > 0.55 && blockMy / measuredMy < 1.9) {
-                val blockWeight = 0.9
-                measuredMx = blockWeight * blockMx + (1 - blockWeight) * measuredMx
-                measuredMy = blockWeight * blockMy + (1 - blockWeight) * measuredMy
-                // The frame's inner edge and the feature's far edge both turn material into background, so blur or
-                // glare that moves one moves the other the same way: their distance is M itself. Thickness and the
-                // corner block are runs of material, and glare shrinks both.
-                val corner = CORNERS[best]
-                fun featureEdge(alongX: Boolean): Double? {
-                    val runs = ArrayList<Double>(3)
-                    for (fraction in FEATURE_RAY_FRACTIONS) {
-                        val run = if (alongX) frameEdgeTransition(
-                            if (corner.xDirection > 0) 0.0 else width - 1,
-                            if (corner.yDirection > 0) verticalThickness + fraction * measuredMy else height - verticalThickness - fraction * measuredMy,
-                            if (corner.xDirection > 0) 1.0 else -1.0, 0.0, width * 0.6,
-                        ) else frameEdgeTransition(
-                            if (corner.xDirection > 0) horizontalThickness + fraction * measuredMx else width - horizontalThickness - fraction * measuredMx,
-                            if (corner.yDirection > 0) 0.0 else height - 1,
-                            0.0, if (corner.yDirection > 0) 1.0 else -1.0, height * 0.6,
-                        )
-                        if (run != null) runs += run
+
+                fun cornerMaterialRun(corner: Corner, alongX: Boolean, cross: Double): Double {
+                    val step = max(0.5, shortestSide / 240)
+                    val limit = (if (alongX) width else height) * 0.6
+                    var distance = 0.0
+                    var lastMaterial = 0.0
+                    var backgroundRun = 0
+                    while (distance <= limit) {
+                        val along = if ((if (alongX) corner.xDirection else corner.yDirection) > 0) distance else (if (alongX) width else height) - distance
+                        val x = if (alongX) along else cross
+                        val y = if (alongX) cross else along
+                        if (isMaterial(image.brightness(x, y, 0.0, 0), x, y)) {
+                            lastMaterial = distance
+                            backgroundRun = 0
+                        } else if (++backgroundRun >= 2) break
+                        distance += step
                     }
-                    return if (runs.size >= 2) median(runs) else null
+                    return lastMaterial
                 }
-                val featureX = featureEdge(true)
-                val featureY = featureEdge(false)
-                val edgeMx = featureX?.let { it - if (corner.xDirection > 0) leftThickness else rightThickness }
-                val edgeMy = featureY?.let { it - if (corner.yDirection > 0) topThickness else bottomThickness }
-                if (edgeMx != null && edgeMy != null && abs(edgeMx / measuredMx - 1) < 0.3 && abs(edgeMy / measuredMy - 1) < 0.3) {
-                    measuredMx = edgeMx
-                    measuredMy = edgeMy
-                    edgeMeasured = true
+                val blockX = DoubleArray(4)
+                val blockY = DoubleArray(4)
+                for ((index, corner) in CORNERS.withIndex()) {
+                    val crossY = if (corner.yDirection > 0) (frame.y + 0.5) * measuredMy else height - (frame.y + 0.5) * measuredMy
+                    val crossX = if (corner.xDirection > 0) (frame.x + 0.5) * measuredMx else width - (frame.x + 0.5) * measuredMx
+                    blockX[index] = cornerMaterialRun(corner, true, crossY)
+                    blockY[index] = cornerMaterialRun(corner, false, crossX)
                 }
-            }
-            // The opening inside the frame is (W + 1) × (H + 1) modules whatever the blur: both of its edges move
-            // with the material. The whole frame, (W + 2) × (H + 2), grows and shrinks with it.
-            val openWidth = width - leftThickness - rightThickness
-            val openHeight = height - topThickness - bottomThickness
-            val sampleSpan = min(measuredMx, measuredMy) * 0.12
-
-            fun cornerBlockScore(corner: Corner, horizontalModule: Double, verticalModule: Double): Double {
-                val markerX = if (corner.xDirection > 0) horizontalThickness else width - horizontalThickness - horizontalModule
-                val markerY = if (corner.yDirection > 0) verticalThickness else height - verticalThickness - verticalModule
-                return materialFraction(markerX + horizontalModule / 2, markerY + verticalModule / 2, horizontalModule * 0.34, verticalModule * 0.34, sampleSpan)
-            }
-            val measuredMarkerCandidates = CORNERS.filter { cornerBlockScore(it, measuredMx, measuredMy) >= 0.88 }
-            val shapes = gates.shapes
-            // With the shapes known, each one is tried at the module its own frame gives, so a module measured
-            // wrong under glare cannot reject the code here.
-            if (measuredMarkerCandidates.size != 1 && shapes == null) {
-                deepestDiagnostics = diagnostics
-                if (measuredMarkerCandidates.isEmpty()) recordRejection("no unique frame-attached M×M marker from inner frame guides", Open3DPCRejection.NoUniqueAttachedMarker, 3)
-                else recordRejection("ambiguous frame-attached corner markers", Open3DPCRejection.AmbiguousCornerMarkers, 3)
-                continue
-            }
-            val measuredMarker = measuredMarkerCandidates.singleOrNull()
-            val measuredMarkerScore = measuredMarker?.let { cornerBlockScore(it, measuredMx, measuredMy) }
-            diagnostics = StructuralDiagnostics(interiorBackground, horizontalThickness, verticalThickness, measuredModuleAspectRatio, measuredMarkerScore)
-            deepestDiagnostics = diagnostics
-
-            val estimatedRows = swiftRound(openHeight / measuredMy).toInt() - 1
-            val estimatedColumns = swiftRound(openWidth / measuredMx).toInt() - 1
-            fun scaleError(rows: Int, columns: Int) =
-                max(abs(openWidth / (columns + 1) / measuredMx - 1), abs(openHeight / (rows + 1) / measuredMy - 1))
-            // `hintedGeometries` in the JavaScript reader: glare that thins the frame shrinks the outside and
-            // widens the opening by the same amount, so their mean, (W + 1.5) modules, holds still. A shape is
-            // kept while the module it gives across and down agree and stay near what was measured, so the hint
-            // never forces a picture into a shape it does not have. The checksum still decides.
-            val hintedErrors = HashMap<Pair<Int, Int>, Double>()
-            if (shapes != null) for ((rows, columns) in shapes) {
-                val across = (width + openWidth) / (2 * columns + 3)
-                val down = (height + openHeight) / (2 * rows + 3)
-                val aspect = abs(across / down - 1)
-                val ratios = doubleArrayOf(across / measuredMx, down / measuredMy)
-                val agrees = if (edgeMeasured) ratios.all { abs(it - 1) <= HINTED_EDGE_LIMIT }
-                else ratios.all { it >= HINTED_RUN_LOWER && it <= HINTED_RUN_UPPER }
-                if (min(width / (columns + 2), height / (rows + 2)) < 2.5 || aspect > HINTED_ASPECT_LIMIT || !agrees) continue
-                hintedErrors[rows to columns] = if (edgeMeasured) ratios.maxOf { abs(it - 1) } else aspect
-            }
-            val geometries = ArrayList<Pair<Int, Int>>(hintedErrors.entries.sortedBy { it.value }.map { it.key })
-            if (shapes == null) for (rowOffset in -1..1) for (columnOffset in -1..1) {
-                val rows = estimatedRows + rowOffset
-                val columns = estimatedColumns + columnOffset
-                if (!validInSomeOrientation(rows, columns)) continue
-                val horizontalModule = width / (columns + 2)
-                val verticalModule = height / (rows + 2)
-                if (min(horizontalModule, verticalModule) < 2.5 || scaleError(rows, columns) > moduleAgreementTolerance) continue
-                geometries += rows to columns
-            }
-            if (geometries.isEmpty()) {
-                deepestDiagnostics = diagnostics
-                recordRejection(if (shapes != null) "frame fits none of the accepted shapes" else "frame scale does not fit a protocol-valid grid", Open3DPCRejection.NoProtocolValidGrid, 5)
-                continue
-            }
-
-            for ((rows, columns) in geometries) {
-                val horizontalModule = width / (columns + 2)
-                val verticalModule = height / (rows + 2)
-                val moduleAspectRatio = max(horizontalModule, verticalModule) / min(horizontalModule, verticalModule)
-                if (gates.requireSquareModules && moduleAspectRatio > squareModuleAspectLimit) {
-                    recordRejection("grid modules are not square (Mx/My ${String.format(java.util.Locale.ROOT, "%.2f", moduleAspectRatio)})", Open3DPCRejection.ModulesNotSquare, 5)
-                    continue
-                }
-                val markerCandidates = CORNERS.filter { cornerBlockScore(it, horizontalModule, verticalModule) >= 0.88 }
-                if (markerCandidates.size != 1 || (shapes == null && markerCandidates[0].id != measuredMarker?.id)) {
-                    recordRejection("corner marker does not agree with measured frame scale", Open3DPCRejection.MarkerDisagreesWithScale, 5)
-                    continue
-                }
-                val marker = markerCandidates[0]
-                val markerScore = cornerBlockScore(marker, horizontalModule, verticalModule)
-                val markerRow = if (marker.yDirection > 0) 0 else rows - 1
-                val markerColumn = if (marker.xDirection > 0) 0 else columns - 1
-                fun pointX(xInset: Double) = if (marker.xDirection > 0) xInset else width - xInset
-                fun pointY(yInset: Double) = if (marker.yDirection > 0) yInset else height - yInset
-
-                var frameHits = 0
-                var frameTotal = 0
-                fun frameProbe(x: Double, y: Double) { frameTotal++; if (isMaterial(image.brightness(x, y, sampleSpan), x, y)) frameHits++ }
-                for (index in 1..18) {
-                    val x = width * index / 19
-                    val y = height * index / 19
-                    frameProbe(x, verticalModule * 0.25)
-                    frameProbe(x, height - verticalModule * 0.25)
-                    frameProbe(horizontalModule * 0.25, y)
-                    frameProbe(width - horizontalModule * 0.25, y)
-                }
-                val frameScore = frameHits.toDouble() / frameTotal
-                if (gates.requireOuterFrameContinuity && frameScore < 0.76) {
-                    recordRejection("outer frame continuity ${swiftRound(frameScore * 100).toInt()}%", Open3DPCRejection.OuterFrameDiscontinuous, 2)
-                    continue
-                }
-                physicalSignatureSeen = true
-
-                val quietPoints = arrayListOf(
-                    pointX(1.75 * horizontalModule) to pointY(verticalModule),
-                    pointX(horizontalModule) to pointY(1.75 * verticalModule),
-                    pointX(1.75 * horizontalModule) to pointY(1.75 * verticalModule),
-                )
-                val markerQuietBandIsClear = quietPoints.all { !isMaterial(image.brightness(it.first, it.second, sampleSpan), it.first, it.second) }
-                if (gates.requireMarkerQuietBand && !markerQuietBandIsClear) {
-                    recordRejection("marker-to-module M/2 background band missing", Open3DPCRejection.MarkerQuietBandMissing, 3)
-                    continue
-                }
-                for (row in 0 until rows) for (column in 0 until columns) {
-                    if (row == markerRow && column == markerColumn) continue
-                    val centerX = (column + 1.5) * horizontalModule
-                    val centerY = (row + 1.5) * verticalModule
-                    if (column == 0) quietPoints += 0.75 * horizontalModule to centerY
-                    if (column == columns - 1) quietPoints += width - 0.75 * horizontalModule to centerY
-                    if (row == 0) quietPoints += centerX to 0.75 * verticalModule
-                    if (row == rows - 1) quietPoints += centerX to height - 0.75 * verticalModule
-                }
-                val quietHits = quietPoints.count { !isMaterial(image.brightness(it.first, it.second, sampleSpan), it.first, it.second) }
-                val quietScore = quietHits.toDouble() / quietPoints.size
-                if (gates.requireModuleQuietBands && quietScore < 0.84) {
-                    recordRejection("M/2 background band missing ${swiftRound(quietScore * 100).toInt()}%", Open3DPCRejection.ModuleQuietBandMissing, 3)
-                    continue
-                }
-
-                val sampled = ArrayList<String>(rows)
-                var lowestConfidence = 1.0
-                for (row in 0 until rows) {
-                    val values = StringBuilder(columns)
-                    for (column in 0 until columns) {
-                        if (row == markerRow && column == markerColumn) { values.append('O'); continue }
-                        val fraction = materialFraction((column + 1.5) * horizontalModule, (row + 1.5) * verticalModule, horizontalModule * 0.30, verticalModule * 0.30, sampleSpan)
-                        lowestConfidence = min(lowestConfidence, abs(fraction - 0.5) * 2)
-                        values.append(if (fraction >= 0.5) '1' else '0')
+                var best = 0
+                for (index in 1 until 4) if (min(blockX[best], blockY[best]) < min(blockX[index], blockY[index])) best = index
+                val medianOther = (0 until 4).filter { it != best }.map { min(blockX[it], blockY[it]) }.sorted()[1]
+                val blockMx = blockX[best] / (1 + frame.x)
+                val blockMy = blockY[best] / (1 + frame.y)
+                if (min(blockX[best], blockY[best]) >= medianOther * (if (frame == FrameKind.Thin) 1.8 else 1.3) &&
+                    blockMx / measuredMx > 0.55 && blockMx / measuredMx < 1.9 &&
+                    blockMy / measuredMy > 0.55 && blockMy / measuredMy < 1.9) {
+                    val blockWeight = 0.9
+                    measuredMx = blockWeight * blockMx + (1 - blockWeight) * measuredMx
+                    measuredMy = blockWeight * blockMy + (1 - blockWeight) * measuredMy
+                    // The frame's inner edge and the feature's far edge both turn material into background, so blur or
+                    // glare that moves one moves the other the same way: their distance is M itself. Thickness and the
+                    // corner block are runs of material, and glare shrinks both.
+                    val corner = CORNERS[best]
+                    fun featureEdge(alongX: Boolean): Double? {
+                        val runs = ArrayList<Double>(3)
+                        for (fraction in FEATURE_RAY_FRACTIONS) {
+                            val run = if (alongX) frameEdgeTransition(
+                                if (corner.xDirection > 0) 0.0 else width - 1,
+                                if (corner.yDirection > 0) verticalThickness + fraction * measuredMy else height - verticalThickness - fraction * measuredMy,
+                                if (corner.xDirection > 0) 1.0 else -1.0, 0.0, width * 0.6,
+                            ) else frameEdgeTransition(
+                                if (corner.xDirection > 0) horizontalThickness + fraction * measuredMx else width - horizontalThickness - fraction * measuredMx,
+                                if (corner.yDirection > 0) 0.0 else height - 1,
+                                0.0, if (corner.yDirection > 0) 1.0 else -1.0, height * 0.6,
+                            )
+                            if (run != null) runs += run
+                        }
+                        return if (runs.size >= 2) median(runs) else null
                     }
-                    sampled += values.toString()
+                    val featureX = featureEdge(true)
+                    val featureY = featureEdge(false)
+                    val edgeMx = featureX?.let { it - if (corner.xDirection > 0) leftThickness else rightThickness }
+                    val edgeMy = featureY?.let { it - if (corner.yDirection > 0) topThickness else bottomThickness }
+                    if (edgeMx != null && edgeMy != null && abs(edgeMx / measuredMx - 1) < 0.3 && abs(edgeMy / measuredMy - 1) < 0.3) {
+                        measuredMx = edgeMx
+                        measuredMy = edgeMy
+                        edgeMeasured = true
+                    }
                 }
-                if (lowestConfidence < 0.30) {
-                    recordRejection("ambiguous cell confidence ${swiftRound(lowestConfidence * 100).toInt()}%", Open3DPCRejection.AmbiguousCellConfidence, 4)
+                // Which frame this is, by the difference of the two thicknesses in modules, each measured along its own
+                // axis: perspective cannot change it, and glare thins both alike.
+                val difference = horizontalThickness / measuredMx - verticalThickness / measuredMy
+                val anotherFrame = if (edgeMeasured) abs(difference - (frame.x - frame.y)) > THICK_TOLERANCE
+                else frame != FrameKind.Thin || max(horizontalThickness / verticalThickness, verticalThickness / horizontalThickness) > THIN_RATIO_LIMIT
+                if (anotherFrame) {
+                    recordRejection("frame sides do not fit this kind of frame", Open3DPCRejection.FrameThicknessInconsistent, 2)
                     continue
                 }
-                val structuralScore = 0.45 * frameScore + 0.25 * markerScore + 0.20 * quietScore + 0.10 * lowestConfidence
-                candidates += SampledMatrix(
-                    sampled, rows, columns, frameScore, horizontalModule, verticalModule, markerScore, quietScore, lowestConfidence,
-                    StructuralDiagnostics(interiorBackground, horizontalThickness, verticalThickness, moduleAspectRatio, markerScore), structuralScore,
-                    hintedErrors[rows to columns] ?: scaleError(rows, columns), edgeMeasured || shapes != null,
-                )
+                // The opening inside the frame is (W + 1) × (H + 1) modules whatever the blur: both of its edges move
+                // with the material. The whole frame, (W + 2) × (H + 2) when thin, grows and shrinks with it.
+                val openWidth = width - leftThickness - rightThickness
+                val openHeight = height - topThickness - bottomThickness
+                val sampleSpan = min(measuredMx, measuredMy) * 0.12
+
+                fun cornerBlockScore(corner: Corner, horizontalModule: Double, verticalModule: Double): Double {
+                    val markerX = if (corner.xDirection > 0) horizontalThickness else width - horizontalThickness - horizontalModule
+                    val markerY = if (corner.yDirection > 0) verticalThickness else height - verticalThickness - verticalModule
+                    return materialFraction(markerX + horizontalModule / 2, markerY + verticalModule / 2, horizontalModule * 0.34, verticalModule * 0.34, sampleSpan)
+                }
+                val measuredMarkerCandidates = CORNERS.filter { cornerBlockScore(it, measuredMx, measuredMy) >= 0.88 }
+                val shapes = gates.shapes
+                // With the shapes known, each one is tried at the module its own frame gives, so a module measured
+                // wrong under glare cannot reject the code here.
+                if (measuredMarkerCandidates.size != 1 && shapes == null) {
+                    deepestDiagnostics = diagnostics
+                    if (measuredMarkerCandidates.isEmpty()) recordRejection("no unique frame-attached M×M marker from inner frame guides", Open3DPCRejection.NoUniqueAttachedMarker, 3)
+                    else recordRejection("ambiguous frame-attached corner markers", Open3DPCRejection.AmbiguousCornerMarkers, 3)
+                    continue
+                }
+                val measuredMarker = measuredMarkerCandidates.singleOrNull()
+                val measuredMarkerScore = measuredMarker?.let { cornerBlockScore(it, measuredMx, measuredMy) }
+                diagnostics = StructuralDiagnostics(interiorBackground, horizontalThickness, verticalThickness, measuredModuleAspectRatio, measuredMarkerScore)
+                deepestDiagnostics = diagnostics
+
+                val estimatedRows = swiftRound(openHeight / measuredMy).toInt() - 1
+                val estimatedColumns = swiftRound(openWidth / measuredMx).toInt() - 1
+                fun scaleError(rows: Int, columns: Int) =
+                    max(abs(openWidth / (columns + 1) / measuredMx - 1), abs(openHeight / (rows + 1) / measuredMy - 1))
+                // `hintedGeometries` in the JavaScript reader: glare that thins the frame shrinks the outside and
+                // widens the opening by the same amount, so their mean, (W + 1.5) modules for a thin frame, holds still. A shape is
+                // kept while the module it gives across and down agree and stay near what was measured, so the hint
+                // never forces a picture into a shape it does not have. The checksum still decides.
+                val hintedErrors = HashMap<Pair<Int, Int>, Double>()
+                if (shapes != null) for ((rows, columns) in shapes) {
+                    if (!frame.fits(rows, columns)) continue
+                    val across = (width + openWidth) / (2 * (columns + 1 + frame.x))
+                    val down = (height + openHeight) / (2 * (rows + 1 + frame.y))
+                    val aspect = abs(across / down - 1)
+                    val ratios = doubleArrayOf(across / measuredMx, down / measuredMy)
+                    val agrees = if (edgeMeasured) ratios.all { abs(it - 1) <= HINTED_EDGE_LIMIT }
+                    else ratios.all { it >= HINTED_RUN_LOWER && it <= HINTED_RUN_UPPER }
+                    if (min(width / (columns + 1 + 2 * frame.x), height / (rows + 1 + 2 * frame.y)) < 2.5 || aspect > HINTED_ASPECT_LIMIT || !agrees) continue
+                    hintedErrors[rows to columns] = if (edgeMeasured) ratios.maxOf { abs(it - 1) } else aspect
+                }
+                val geometries = ArrayList<Pair<Int, Int>>(hintedErrors.entries.sortedBy { it.value }.map { it.key })
+                if (shapes == null) for (rowOffset in -1..1) for (columnOffset in -1..1) {
+                    val rows = estimatedRows + rowOffset
+                    val columns = estimatedColumns + columnOffset
+                    if (!frame.fits(rows, columns)) continue
+                    val horizontalModule = width / (columns + 1 + 2 * frame.x)
+                    val verticalModule = height / (rows + 1 + 2 * frame.y)
+                    if (min(horizontalModule, verticalModule) < 2.5 || scaleError(rows, columns) > moduleAgreementTolerance) continue
+                    geometries += rows to columns
+                }
+                if (geometries.isEmpty()) {
+                    deepestDiagnostics = diagnostics
+                    recordRejection(if (shapes != null) "frame fits none of the accepted shapes" else "frame scale does not fit a protocol-valid grid", Open3DPCRejection.NoProtocolValidGrid, 5)
+                    continue
+                }
+
+                for ((rows, columns) in geometries) {
+                    val horizontalModule = width / (columns + 1 + 2 * frame.x)
+                    val verticalModule = height / (rows + 1 + 2 * frame.y)
+                    val moduleAspectRatio = max(horizontalModule, verticalModule) / min(horizontalModule, verticalModule)
+                    if (gates.requireSquareModules && moduleAspectRatio > squareModuleAspectLimit) {
+                        recordRejection("grid modules are not square (Mx/My ${String.format(java.util.Locale.ROOT, "%.2f", moduleAspectRatio)})", Open3DPCRejection.ModulesNotSquare, 5)
+                        continue
+                    }
+                    val markerCandidates = CORNERS.filter { cornerBlockScore(it, horizontalModule, verticalModule) >= 0.88 }
+                    if (markerCandidates.size != 1 || (shapes == null && markerCandidates[0].id != measuredMarker?.id)) {
+                        recordRejection("corner marker does not agree with measured frame scale", Open3DPCRejection.MarkerDisagreesWithScale, 5)
+                        continue
+                    }
+                    val marker = markerCandidates[0]
+                    val markerScore = cornerBlockScore(marker, horizontalModule, verticalModule)
+                    val markerRow = if (marker.yDirection > 0) 0 else rows - 1
+                    val markerColumn = if (marker.xDirection > 0) 0 else columns - 1
+                    fun pointX(xInset: Double) = if (marker.xDirection > 0) xInset else width - xInset
+                    fun pointY(yInset: Double) = if (marker.yDirection > 0) yInset else height - yInset
+
+                    var frameHits = 0
+                    var frameTotal = 0
+                    fun frameProbe(x: Double, y: Double) { frameTotal++; if (isMaterial(image.brightness(x, y, sampleSpan), x, y)) frameHits++ }
+                    for (index in 1..18) {
+                        val x = width * index / 19
+                        val y = height * index / 19
+                        frameProbe(x, verticalModule * frame.y / 2)
+                        frameProbe(x, height - verticalModule * frame.y / 2)
+                        frameProbe(horizontalModule * frame.x / 2, y)
+                        frameProbe(width - horizontalModule * frame.x / 2, y)
+                    }
+                    val frameScore = frameHits.toDouble() / frameTotal
+                    if (gates.requireOuterFrameContinuity && frameScore < 0.76) {
+                        recordRejection("outer frame continuity ${swiftRound(frameScore * 100).toInt()}%", Open3DPCRejection.OuterFrameDiscontinuous, 2)
+                        continue
+                    }
+                    physicalSignatureSeen = true
+
+                    val quietPoints = arrayListOf(
+                        pointX((frame.x + 1.25) * horizontalModule) to pointY((frame.y + 0.5) * verticalModule),
+                        pointX((frame.x + 0.5) * horizontalModule) to pointY((frame.y + 1.25) * verticalModule),
+                        pointX((frame.x + 1.25) * horizontalModule) to pointY((frame.y + 1.25) * verticalModule),
+                    )
+                    val markerQuietBandIsClear = quietPoints.all { !isMaterial(image.brightness(it.first, it.second, sampleSpan), it.first, it.second) }
+                    if (gates.requireMarkerQuietBand && !markerQuietBandIsClear) {
+                        recordRejection("marker-to-module M/2 background band missing", Open3DPCRejection.MarkerQuietBandMissing, 3)
+                        continue
+                    }
+                    for (row in 0 until rows) for (column in 0 until columns) {
+                        if (row == markerRow && column == markerColumn) continue
+                        val centerX = (column + 1 + frame.x) * horizontalModule
+                        val centerY = (row + 1 + frame.y) * verticalModule
+                        if (column == 0) quietPoints += (frame.x + 0.25) * horizontalModule to centerY
+                        if (column == columns - 1) quietPoints += width - (frame.x + 0.25) * horizontalModule to centerY
+                        if (row == 0) quietPoints += centerX to (frame.y + 0.25) * verticalModule
+                        if (row == rows - 1) quietPoints += centerX to height - (frame.y + 0.25) * verticalModule
+                    }
+                    val quietHits = quietPoints.count { !isMaterial(image.brightness(it.first, it.second, sampleSpan), it.first, it.second) }
+                    val quietScore = quietHits.toDouble() / quietPoints.size
+                    if (gates.requireModuleQuietBands && quietScore < 0.84) {
+                        recordRejection("M/2 background band missing ${swiftRound(quietScore * 100).toInt()}%", Open3DPCRejection.ModuleQuietBandMissing, 3)
+                        continue
+                    }
+
+                    val sampled = ArrayList<String>(rows)
+                    var lowestConfidence = 1.0
+                    for (row in 0 until rows) {
+                        val values = StringBuilder(columns)
+                        for (column in 0 until columns) {
+                            if (row == markerRow && column == markerColumn) { values.append('O'); continue }
+                            val fraction = materialFraction((column + 1 + frame.x) * horizontalModule, (row + 1 + frame.y) * verticalModule, horizontalModule * 0.30, verticalModule * 0.30, sampleSpan)
+                            lowestConfidence = min(lowestConfidence, abs(fraction - 0.5) * 2)
+                            values.append(if (fraction >= 0.5) '1' else '0')
+                        }
+                        sampled += values.toString()
+                    }
+                    if (lowestConfidence < 0.30) {
+                        recordRejection("ambiguous cell confidence ${swiftRound(lowestConfidence * 100).toInt()}%", Open3DPCRejection.AmbiguousCellConfidence, 4)
+                        continue
+                    }
+                    val structuralScore = 0.45 * frameScore + 0.25 * markerScore + 0.20 * quietScore + 0.10 * lowestConfidence
+                    candidates += SampledMatrix(
+                        sampled, rows, columns, frameScore, horizontalModule, verticalModule, markerScore, quietScore, lowestConfidence,
+                        StructuralDiagnostics(interiorBackground, horizontalThickness, verticalThickness, moduleAspectRatio, markerScore), structuralScore,
+                        hintedErrors[rows to columns] ?: scaleError(rows, columns), edgeMeasured || shapes != null,
+                        frame, doubleArrayOf(leftThickness, topThickness, width - rightThickness, height - bottomThickness), measuredMx to measuredMy,
+                    )
+                }
             }
         }
         val ranked = candidates.sortedByDescending { it.structuralScore }
         val best = ranked.firstOrNull() ?: return SamplingResult(emptyList(), rejection, rejectionReason, deepestDiagnostics, physicalSignatureSeen)
         val runnerUp = ranked.getOrNull(1)
-        if (runnerUp != null && (runnerUp.rows != best.rows || runnerUp.columns != best.columns) && best.structuralScore - runnerUp.structuralScore < 0.06) {
+        if (runnerUp != null && (runnerUp.rows != best.rows || runnerUp.columns != best.columns || runnerUp.frame != best.frame) && best.structuralScore - runnerUp.structuralScore < 0.06) {
             if (best.lowestCellConfidence - runnerUp.lowestCellConfidence < CELL_CONFIDENCE_TIE_BREAK) {
                 val tied = ranked.filter { best.structuralScore - it.structuralScore < 0.06 }.sortedBy { it.scaleError }
                 if (tied[0].edgeMeasured && tied[0].scaleError <= SCALE_AGREEMENT && tied[1].scaleError - tied[0].scaleError >= SCALE_SEPARATION)
