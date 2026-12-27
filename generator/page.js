@@ -90,12 +90,21 @@ function fromBehind(code) {
   return other === null ? 'not read' : `another payload: ${other || 'empty'}`;
 }
 
-/** Turns the picture over, as if the code were seen from behind; the files stay the front. */
-function flip(on) {
-  $('flip').checked = on;
-  $('preview').classList.toggle('flipped', on);
-  $('side').textContent = on ? 'From behind, as in a mirror' : 'Front';
+/** How the picture lies: turned over, as if seen from behind, and turned on the screen. The files stay the front, upright. */
+let angle = 0;
+function pose() {
+  const flipped = $('flip').checked;
+  const { classList, style } = $('preview');
+  style.setProperty('--flip', flipped ? '180deg' : '0deg');
+  style.setProperty('--turn', `${angle}deg`);
+  classList.toggle('quarter', angle % 180 !== 0);
+  // The flip comes after the turn, so a picture turned over turns the other way.
+  const turned = (((flipped ? -angle : angle) % 360) + 360) % 360;
+  $('side').textContent = (flipped ? 'From behind, as in a mirror' : 'Front') + ({ 90: ', turned 90° right', 180: ', upside down', 270: ', turned 90° left' }[turned] ?? '');
 }
+function flip(on) { $('flip').checked = on; pose(); }
+/** Turns the picture by a quarter as it looks on the screen: 1 is right, -1 left. */
+function turn(way) { angle += ($('flip').checked ? -90 : 90) * way; pose(); }
 
 function render() {
   const v3 = form.elements.format.value === 'v3';
@@ -129,6 +138,8 @@ function render() {
 
   const size = o.physicalSize(geometry.h, geometry.w, module, { twoSided });
   $('preview').innerHTML = o.svg(code, { module, debug: $('debug').checked, quietZone: $('showQuiet').checked });
+  const box = $('preview').firstElementChild.viewBox.baseVal;
+  $('preview').style.setProperty('--ratio', box.width / box.height);
   $('legend').hidden = !$('debug').checked;
   $('dims').replaceChildren(`${mm(size.width)} × ${mm(size.height)} mm`, Object.assign(document.createElement('small'), { textContent: `${mm(size.quietWidth)} × ${mm(size.quietHeight)} mm with the quiet zone` }));
   const facts = [
@@ -178,7 +189,9 @@ $('png').addEventListener('click', () => {
 });
 $('more').addEventListener('click', () => { larger = !larger; render(); });
 for (const id of ['debug', 'showQuiet']) $(id).addEventListener('change', render);
-$('flip').addEventListener('change', () => flip($('flip').checked));
+$('flip').addEventListener('change', pose);
+$('turnLeft').addEventListener('click', () => turn(-1));
+$('turnRight').addEventListener('click', () => turn(1));
 form.addEventListener('submit', (event) => event.preventDefault());
 form.addEventListener('input', (event) => {
   if (event.target.name === 'shape') {

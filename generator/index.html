@@ -25,7 +25,10 @@
   <section class="stage" aria-label="Preview and downloads">
     <div class="preview" id="preview"></div>
     <p class="side" id="side" aria-live="polite"></p>
-    <label class="flip"><input type="checkbox" role="switch" id="flip"> Flip</label>
+    <div class="turns">
+      <label class="flip"><input type="checkbox" role="switch" id="flip"> Flip</label>
+      <span class="rotate" role="group" aria-label="Rotate"><button type="button" id="turnLeft" aria-label="Rotate 90° left">↺</button> Rotate <button type="button" id="turnRight" aria-label="Rotate 90° right">↻</button></span>
+    </div>
     <p class="dims" id="dims"></p>
     <div class="toggles">
       <label><input type="checkbox" id="showQuiet" checked> Quiet zone</label>
@@ -40,7 +43,7 @@
       <button id="svg">SVG</button>
       <button id="png">PNG</button>
     </div>
-    <p class="hint">STL is the dark material alone. The backing is the light body it sits in, with the quiet zone and a plate under it: load both as one object and give each its filament. Flip changes only the picture here: every file is the front.</p>
+    <p class="hint">STL is the dark material alone. The backing is the light body it sits in, with the quiet zone and a plate under it: load both as one object and give each its filament. Flip and Rotate change only the picture here: every file is the front, upright.</p>
     <dl class="facts" id="facts"></dl>
   </section>
 
